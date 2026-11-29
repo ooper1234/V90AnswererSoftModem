@@ -213,6 +213,101 @@ index ea7ce15..8a7d159 100644
      /// Pages finished so far in this call, taken or not.
      pub fn pages_received(&self) -> usize {
          self.pages_received
+diff --git a/crates/fax/src/ecm.rs b/crates/fax/src/ecm.rs
+index 7e6a3f8..2404594 100644
+--- a/crates/fax/src/ecm.rs
++++ b/crates/fax/src/ecm.rs
+@@ -216,13 +216,28 @@ impl Collector {
+         Self {
+             // The largest FCD frame is 262 octets: address, control, FCF, the
+             // frame number, 256 of data and two of check.
+-            decoder: hdlc::Decoder::new(Fcs::Bits16).with_max_octets(300),
++            decoder: Self::decoder(),
+             frames: vec![None; BLOCK_FRAMES],
+             rcps: 0,
+             bad: 0,
+         }
+     }
+ 
++    fn decoder() -> hdlc::Decoder {
++        hdlc::Decoder::new(Fcs::Bits16).with_max_octets(300)
++    }
++
++    /// A new burst is about to begin: forget the bits of any frame the last
++    /// one left unfinished. A burst ends when its carrier is judged gone,
++    /// and that can be a moment before the closing flag of its last RCP has
++    /// come through the receiver. Left in the decoder, that RCP was closed
++    /// by the next burst's first flag and taken as the next block's end
++    /// before any of its frames had come (a live call, 2026-11-29: a block
++    /// of 256 frames lost to an RCP from the block before).
++    pub fn new_burst(&mut self) {
++        self.decoder = Self::decoder();
++    }
++
+     pub fn feed_bits(&mut self, bits: &[bool]) {
+         for &bit in bits {
+             match self.decoder.feed(bit) {
+@@ -283,6 +298,7 @@ impl Collector {
+     /// is kept, and only the RCP count starts again.
+     pub fn next_partial_page(&mut self) {
+         self.rcps = 0;
++        self.new_burst();
+     }
+ 
+     /// Hand over the block's data in frame order, and start a new block.
+@@ -299,6 +315,7 @@ impl Collector {
+         }
+         self.frames.fill(None);
+         self.rcps = 0;
++        self.new_burst();
+         out
+     }
+ }
+@@ -321,6 +338,44 @@ mod tests {
+         assert_eq!(printed(PostMessage::Eop.code()), "11110100");
+     }
+ 
++    /// A block whose carrier was judged gone just before the closing flag
++    /// of its last RCP: those bits must not be closed by the next block's
++    /// first flag into an RCP that ends the next block before it begins.
++    #[test]
++    fn an_rcp_cut_short_at_the_end_of_a_block_does_not_end_the_next_one() {
++        let data = [0x55u8; 64];
++        let frames: Vec<(u8, &[u8])> = (0..4).map(|n| (n, &data[..])).collect();
++        let bits = partial_page(&frames, 14_400);
++        let flag = [false, true, true, true, true, true, true, false];
++        // The longest start of the block that leaves the last RCP whole but
++        // for its closing flag: two RCPs out, and a flag would make three.
++        let cut = (0..bits.len())
++            .rev()
++            .find(|&cut| {
++                let mut c = Collector::new();
++                c.feed_bits(&bits[..cut]);
++                let before = c.rcps;
++                c.feed_bits(&flag);
++                before == RCP_FRAMES - 1 && c.rcps == RCP_FRAMES
++            })
++            .expect("a place to cut");
++        let mut collector = Collector::new();
++        collector.feed_bits(&bits[..cut]);
++        assert_eq!(collector.count(), 4);
++        assert_eq!(collector.take_block(4).len(), 4 * 64);
++        // The next block's synchronization flags, and nothing else yet.
++        for _ in 0..20 {
++            collector.feed_bits(&flag);
++        }
++        assert!(!collector.ended(), "an RCP from the block before ended this one");
++        // And a retransmission, the same.
++        let mut collector = Collector::new();
++        collector.feed_bits(&bits[..cut]);
++        collector.next_partial_page();
++        collector.feed_bits(&flag);
++        assert!(!collector.ended());
++    }
++
+     #[test]
+     fn figure_a1s_example_counters_go_out_as_it_draws_them() {
+         // PC = 1, BC = 2, FC = 10, and the bits "transmit left to right":
 diff --git a/crates/fax/src/t30.rs b/crates/fax/src/t30.rs
 index 54d5917..e2a3c49 100644
 --- a/crates/fax/src/t30.rs
