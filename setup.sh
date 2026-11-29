@@ -3,7 +3,8 @@
 # AudioSocket), the audio pacer, the modem answerer and (optionally) a fax
 # answerer on the same number, in Docker.
 #
-#   ./setup.sh             ask everything, write the configs, build and start
+#   ./setup.sh             ask everything (modems and faxes, faxes only, or modems
+#                          only), write the configs, build and start
 #   ./setup.sh status      what is running, SIP registrations, recent calls and faxes
 #   ./setup.sh logs        follow the logs (Ctrl-C to stop)
 #   ./setup.sh restart     restart the stack (and apply edited config files)
@@ -86,7 +87,23 @@ find_docker() {
     else die "Docker Compose is missing (install docker-compose-v2 or the compose plugin)."; fi
 }
 
-compose() { "${COMPOSE[@]}" -f "$DEPLOY/compose.yaml" --env-file "$GEN/stack.env" "$@"; }
+compose() {
+    # A stack.env from before the line modes has no profiles: it was a modem stack.
+    if [ -z "${COMPOSE_PROFILES+x}" ] && ! grep -q '^COMPOSE_PROFILES=' "$GEN/stack.env" 2>/dev/null; then
+        COMPOSE_PROFILES=modem "${COMPOSE[@]}" -f "$DEPLOY/compose.yaml" --env-file "$GEN/stack.env" "$@"
+    else
+        "${COMPOSE[@]}" -f "$DEPLOY/compose.yaml" --env-file "$GEN/stack.env" "$@"
+    fi
+}
+
+# LINE_MODE (both, fax or modem) -> MODEM and FAX, y or n.
+line_flags() {
+    case ${LINE_MODE:-both} in
+        both) MODEM=y; FAX=y ;;
+        fax) MODEM=n; FAX=y ;;
+        *) MODEM=y; FAX=n ;;
+    esac
+}
 
 need_setup() { [ -f "$GEN/stack.env" ] || die "Not set up yet. Run ./setup.sh first."; }
 
@@ -105,55 +122,79 @@ questions() {
     ask LAN_NET "Your local network (devices allowed to register as an ATA)" "${LAN_NET:-${lan_net:-192.168.1.0/24}}"
     ask PUBLIC_IP "Public internet address, if callers come from a SIP provider through NAT (blank if not)" "${PUBLIC_IP-}"
 
-    echo; bold "2. How modems call in"
-    info "a) an ATA on your network (a modem plugged into its phone port)"
+    echo; bold "2. What answers the calls"
+    info "a) modems and faxes on one number: every call is answered as a modem call,"
+    info "   and a fax (its calling tone or V.8 call menu) is switched to the fax answerer"
+    info "b) faxes only: every call is a fax"
+    info "c) modems only"
+    local mode_def=a m
+    case ${LINE_MODE:-} in
+        fax) mode_def=b ;;
+        modem) mode_def=c ;;
+        both) mode_def=a ;;
+        *) [ "${FAX:-y}" = n ] && mode_def=c ;;   # settings from before the line modes
+    esac
+    while true; do
+        ask m "Answer with a, b or c" "$mode_def"
+        case $m in
+            [Aa]) LINE_MODE=both; break ;;
+            [Bb]) LINE_MODE=fax; break ;;
+            [Cc]) LINE_MODE=modem; break ;;
+        esac
+    done
+    line_flags
+
+    echo; bold "3. How calls come in"
+    info "a) an ATA on your network (a modem or fax machine plugged into its phone port)"
     info "b) a SIP provider (a phone number people dial)"
     ask_yes USE_ATA "Use an ATA?" "${USE_ATA:-y}"
     ask_yes USE_TRUNK "Use a SIP provider?" "${USE_TRUNK:-n}"
     [ "$USE_ATA" = y ] || [ "$USE_TRUNK" = y ] || die "Choose an ATA, a SIP provider, or both."
 
     if [ "$USE_ATA" = y ]; then
-        echo; bold "3. The ATA's SIP account (you will type these into the ATA)"
+        echo; bold "4. The ATA's SIP account (you will type these into the ATA)"
         ask ATA_USER "SIP username for the ATA" "${ATA_USER:-modem1}"
         [[ $ATA_USER =~ ^[A-Za-z0-9_.-]+$ ]] || die "Use letters, digits, '.', '_' or '-' in the username."
         ask_secret ATA_PASS "SIP password for the ATA"
-        ask MODEM_NUMBER "Number the modem dials" "${MODEM_NUMBER:-5551000}"
+        ask MODEM_NUMBER "Number the modem or fax machine dials" "${MODEM_NUMBER:-5551000}"
         [[ $MODEM_NUMBER =~ ^[0-9]+$ ]] || die "The number must be digits."
     fi
 
     if [ "$USE_TRUNK" = y ]; then
-        echo; bold "4. The SIP provider (from your provider's account page)"
+        echo; bold "5. The SIP provider (from your provider's account page)"
         ask TRUNK_HOST "Provider's SIP server (host or host:port)" "${TRUNK_HOST-}"
         [ -n "$TRUNK_HOST" ] || die "The provider's SIP server is needed."
         ask TRUNK_USER "Account username / number" "${TRUNK_USER-}"
         ask TRUNK_AUTH_USER "Authentication username" "${TRUNK_AUTH_USER:-$TRUNK_USER}"
         ask_secret TRUNK_PASS "Account password"
         ask_yes TRUNK_REGISTER "Register with the provider (needed for most accounts)?" "${TRUNK_REGISTER:-y}"
-        info "Every call the provider sends is answered by the modem."
+        info "Every call the provider sends is answered here."
     fi
 
-    echo; bold "5. Ports"
+    echo; bold "6. Ports"
     ask SIP_PORT "SIP port (UDP)" "${SIP_PORT:-5060}"
     ask RTP_START "First RTP audio port (UDP; 100 are used)" "${RTP_START:-10000}"
     ask PACER_PORT "Internal AudioSocket port" "${PACER_PORT:-9310}"
     for p in "$SIP_PORT" "$RTP_START" "$PACER_PORT"; do valid_port "$p" || die "$p is not a usable port (1024-65535)."; done
     RTP_END=$((RTP_START + 99)); ANSWERER_PORT=$((PACER_PORT + 1)); FAX_PORT=$((PACER_PORT + 2))
 
-    echo; bold "6. Modem modes"
-    info "V.90, V.34, V.32bis, V.22bis, V.23, Bell 103, V.21 and HST are always on."
-    ask_yes X2 "U.S. Robotics x2 (56k; needs a u-law line)" "${X2:-y}"
-    ask_yes PCM_UP "V.92 PCM upstream (faster uploads; experimental)" "${PCM_UP:-y}"
-    ask_yes QC "V.92 Quick Connect (faster reconnects)" "${QC:-y}"
-    info "V.8bis is another way for modems to start a call. Callers connect without it;"
-    info "turning it on is experimental and has not been tested on live calls."
-    ask_yes V8BIS "V.8bis answering (experimental)" "${V8BIS:-n}"
+    if [ "$MODEM" = y ]; then
+        echo; bold "7. Modem modes"
+        info "V.90, V.34, V.32bis, V.22bis, V.23, Bell 103, V.21 and HST are always on."
+        ask_yes X2 "U.S. Robotics x2 (56k; needs a u-law line)" "${X2:-y}"
+        ask_yes PCM_UP "V.92 PCM upstream (faster uploads; experimental)" "${PCM_UP:-y}"
+        ask_yes QC "V.92 Quick Connect (faster reconnects)" "${QC:-y}"
+        info "V.8bis is another way for modems to start a call. Callers connect without it;"
+        info "turning it on is experimental and has not been tested on live calls."
+        ask_yes V8BIS "V.8bis answering (experimental)" "${V8BIS:-n}"
+    else
+        X2=${X2:-y}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
+    fi
 
-    echo; bold "7. Fax"
-    info "Fax machines can call the same number as modems: a fax's calling tone,"
-    info "or its V.8 call menu, moves the call to the fax answerer. It takes"
-    info "V.34 (Super G3, up to 33600), V.17, V.29 and V.27 ter, and saves each fax as a PDF."
-    ask_yes FAX "Receive faxes on the modem's number?" "${FAX:-y}"
     if [ "$FAX" = y ]; then
+        echo; bold "8. Fax"
+        info "The fax answerer takes V.34 (Super G3, up to 33600), V.17, V.29 and V.27 ter,"
+        info "and saves each fax as a PDF."
         ask FAX_ID "Station name the fax sends to callers (up to 20 characters)" "${FAX_ID:-SoftFax}"
         [[ $FAX_ID =~ ^[A-Za-z0-9\ +._-]{1,20}$ ]] || die "Use up to 20 letters, digits, spaces or + . _ - in the station name."
     fi
@@ -166,8 +207,13 @@ summary() {
     [ "$USE_ATA" = y ] && info "ATA account         $ATA_USER, modem dials $MODEM_NUMBER"
     [ "$USE_TRUNK" = y ] && info "SIP provider        $TRUNK_USER @ $TRUNK_HOST (register: $TRUNK_REGISTER)"
     info "Ports               SIP $SIP_PORT/udp, RTP $RTP_START-$RTP_END/udp"
-    info "Modes               x2 $X2, V.92 PCM upstream $PCM_UP, Quick Connect $QC, V.8bis $V8BIS"
-    if [ "$FAX" = y ]; then info "Fax                 on, station name \"$FAX_ID\""; else info "Fax                 off"; fi
+    if [ "$MODEM" = y ]; then info "Modes               x2 $X2, V.92 PCM upstream $PCM_UP, Quick Connect $QC, V.8bis $V8BIS"; fi
+    case $LINE_MODE in
+        both) info "Answers             modems and faxes (a fax is switched to the fax answerer)" ;;
+        fax) info "Answers             faxes only" ;;
+        *) info "Answers             modems only" ;;
+    esac
+    if [ "$FAX" = y ]; then info "Fax station name    \"$FAX_ID\""; fi
 }
 
 # --- writing the configs ----------------------------------------------------
@@ -180,19 +226,20 @@ write_configs() {
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
-                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS FAX FAX_ID; do
+                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
 
     {
         printf 'PACER_PORT=%s\nANSWERER_PORT=%s\nFAX_PORT=%s\n' "$PACER_PORT" "$ANSWERER_PORT" "$FAX_PORT"
-        if [ "$FAX" = y ]; then
-            # The profile starts the faxd container; FAX_TARGET points the pacer at it.
-            printf 'COMPOSE_PROFILES=fax\nFAX_TARGET=127.0.0.1:%s\nFAX_ID=%s\n' "$FAX_PORT" "$FAX_ID"
-        else
-            printf 'FAX_TARGET=\n'
-        fi
+        # Profiles: "modem" runs the pacer and the modem answerer, "fax" the
+        # fax answerer. FAX_TARGET points the pacer at faxd for the switch.
+        case $LINE_MODE in
+            both) printf 'COMPOSE_PROFILES=modem,fax\nFAX_TARGET=127.0.0.1:%s\nFAX_ID=%s\n' "$FAX_PORT" "$FAX_ID" ;;
+            fax) printf 'COMPOSE_PROFILES=fax\nFAX_TARGET=\nFAX_ID=%s\n' "$FAX_ID" ;;
+            *) printf 'COMPOSE_PROFILES=modem\nFAX_TARGET=\n' ;;
+        esac
     } > "$GEN/stack.env"
 
     yes1() { [ "$1" = y ] && echo 1 || echo 0; }
@@ -214,7 +261,7 @@ V90_X2=$(yes1 "$X2")
 V92_PCM_UPSTREAM=$(yes1 "$PCM_UP")
 V92_PCM_ECHO=$(yes1 "$PCM_UP")
 # A fax's V.8 call menu is left unanswered and handed to the fax answerer.
-V90_FAX_HANDOFF=$(yes1 "$FAX")
+V90_FAX_HANDOFF=$( [ "$LINE_MODE" = both ] && echo 1 || echo 0 )
 EOF
 
     cat > "$GEN/rtp.conf" <<EOF
@@ -337,12 +384,29 @@ EOF
 static=yes
 writeprotect=yes
 
-; Every call ends up here: answered by the modem through the pacer.
+EOF
+        if [ "$LINE_MODE" = fax ]; then
+            cat <<EOF
+
+; Every call ends up here: a fax, answered by the fax answerer. Its
+; AudioSocket UUID carries the call's id (UNIQUEID), which names its files.
+[modem]
+exten => s,1,Answer()
+ same => n,Set(FAXSEQ=000000000000\${CUT(UNIQUEID,.,2)})
+ same => n,AudioSocket(\${UNIQUEID:0:8}-\${UNIQUEID:8:2}00-0000-0000-\${FAXSEQ:-12},127.0.0.1:$FAX_PORT)
+ same => n,Hangup()
+EOF
+        else
+            cat <<EOF
+
+; Every call ends up here: answered by the modem through the pacer, which
+; switches a fax to the fax answerer when that is on.
 [modem]
 exten => s,1,Answer()
  same => n,AudioSocket($UUID,127.0.0.1:$PACER_PORT)
  same => n,Hangup()
 EOF
+        fi
         if [ "$USE_ATA" = y ]; then
             cat <<EOF
 
@@ -385,10 +449,12 @@ check() {
     if "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "module show like app_audiosocket" 2>/dev/null | grep -q Running; then
         info "Asterisk is running with the patched AudioSocket."
     else warn "Asterisk or its AudioSocket module is not running (./setup.sh logs)."; ok=0; fi
-    if "${DOCKER[@]}" exec v90modem-answerer sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
-        | grep -qi ":$(printf '%04X' "$ANSWERER_PORT") 0A"; then
-        info "The modem answerer is listening."
-    else warn "The modem answerer is not listening yet (./setup.sh logs)."; ok=0; fi
+    if [ "${MODEM:-y}" = y ]; then
+        if "${DOCKER[@]}" exec v90modem-answerer sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
+            | grep -qi ":$(printf '%04X' "$ANSWERER_PORT") 0A"; then
+            info "The modem answerer is listening."
+        else warn "The modem answerer is not listening yet (./setup.sh logs)."; ok=0; fi
+    fi
     if [ "${FAX:-n}" = y ]; then
         if "${DOCKER[@]}" exec v90modem-faxd sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
             | grep -qi ":$(printf '%04X' "$FAX_PORT") 0A"; then
@@ -418,16 +484,16 @@ instructions() {
         info "  Codec:                G.711 u-law only"
         info "  Silence suppression, echo cancellation, echo suppression: off"
         info "  Jitter buffer:        small and fixed"
-        info "Then the modem dials $MODEM_NUMBER (on a PAP2: *99$MODEM_NUMBER)."
+        info "Then the modem or fax machine dials $MODEM_NUMBER (on a PAP2: *99$MODEM_NUMBER)."
     fi
     if [ "${USE_TRUNK:-n}" = y ]; then
         info "Callers dial your provider's number. Behind a router, forward UDP $SIP_PORT and"
         info "$RTP_START-$RTP_END to $LAN_IP, and turn off the router's SIP ALG."
     fi
     info "Open the same UDP ports in this machine's firewall if it has one."
-    info "Dial-up clients: no username or password; set DNS to 10.0.2.3."
+    if [ "${MODEM:-y}" = y ]; then info "Dial-up clients: no username or password; set DNS to 10.0.2.3."; fi
     if [ "${FAX:-n}" = y ]; then
-        info "Faxes sent to the same number are saved in $DEPLOY/fax/ as PDFs"
+        info "Faxes are saved in $DEPLOY/fax/ as PDFs"
         info "(<call id>.pdf, with <call id>.txt saying how the call went)."
     fi
     info "./setup.sh status shows what is running; ./setup.sh logs follows the calls."
@@ -435,7 +501,13 @@ instructions() {
 
 # --- commands ---------------------------------------------------------------
 
-load_settings() { if [ -f "$SETTINGS" ]; then set -a; . "$SETTINGS"; set +a; fi; }
+load_settings() {
+    if [ -f "$SETTINGS" ]; then set -a; . "$SETTINGS"; set +a; fi
+    if [ -z "${LINE_MODE:-}" ]; then   # settings from before the line modes
+        if [ -f "$SETTINGS" ] && [ "${FAX:-n}" != y ]; then LINE_MODE=modem; else LINE_MODE=both; fi
+    fi
+    line_flags
+}
 
 cmd_setup() {
     bold "V.90 modem server setup"
@@ -454,12 +526,20 @@ cmd_setup() {
     local ours; ours=$("${DOCKER[@]}" ps -q --filter name=^v90modem-asterisk$ 2>/dev/null || true)
     if [ -z "$ours" ]; then
         port_busy udp "$SIP_PORT" && die "UDP port $SIP_PORT is already in use (another SIP server?). Choose another SIP port."
-        port_busy tcp "$PACER_PORT" && die "TCP port $PACER_PORT is in use. Choose another AudioSocket port."
-        port_busy tcp "$ANSWERER_PORT" && die "TCP port $ANSWERER_PORT is in use. Choose another AudioSocket port."
+        if [ "$MODEM" = y ]; then
+            port_busy tcp "$PACER_PORT" && die "TCP port $PACER_PORT is in use. Choose another AudioSocket port."
+            port_busy tcp "$ANSWERER_PORT" && die "TCP port $ANSWERER_PORT is in use. Choose another AudioSocket port."
+        fi
         [ "$FAX" = y ] && port_busy tcp "$FAX_PORT" && die "TCP port $FAX_PORT is in use. Choose another AudioSocket port."
     fi
 
     write_configs
+    # Containers of a part now turned off (a profile no longer chosen) are
+    # not removed by "up": take them away first.
+    local off=()
+    [ "$MODEM" = y ] || off+=(pacer answerer)
+    [ "$FAX" = y ] || off+=(faxd)
+    if [ ${#off[@]} -gt 0 ]; then COMPOSE_PROFILES=modem,fax compose rm -sf "${off[@]}" >/dev/null 2>&1 || true; fi
     echo; bold "Building (the first build takes several minutes)"
     compose build
     echo; bold "Starting"
@@ -478,7 +558,7 @@ cmd_status() {
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "pjsip show registrations" 2>/dev/null | grep -E 'Registered|Rejected|Unregistered|Failed' || true
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "core show channels count" 2>/dev/null | grep -i 'active call' || true
     echo; bold "Recent calls"
-    "${DOCKER[@]}" logs --since 24h v90modem-answerer 2>&1 | grep -E 'DATA MODE|call summary' | tail -10 || true
+    if [ "${MODEM:-y}" = y ]; then "${DOCKER[@]}" logs --since 24h v90modem-answerer 2>&1 | grep -E 'DATA MODE|call summary' | tail -10 || true; fi
     if [ "${FAX:-n}" = y ]; then
         echo; bold "Recent faxes ($DEPLOY/fax)"
         "${DOCKER[@]}" logs --since 24h v90modem-faxd 2>&1 | grep -E 'ended after|closed after' | tail -10 || true

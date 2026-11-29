@@ -1,6 +1,8 @@
 # The modem server in one stack: Asterisk (with the patched AudioSocket), the
 # audio pacer that gives calls a steady 20 ms clock, the modem answerer, and
-# (profile "fax", which setup.sh turns on) the fax answerer on the same number.
+# the fax answerer. Profiles pick the parts: "modem" (the pacer and the modem
+# answerer) and "fax" (the fax answerer); setup.sh sets COMPOSE_PROFILES to
+# modem,fax, fax or modem.
 # ./setup.sh writes generated/ and runs this; by hand:
 #   docker compose -f deploy/compose.yaml --env-file deploy/generated/stack.env up -d --build
 # Host networking: SIP and RTP need no port mapping, and AudioSocket stays on
@@ -25,6 +27,7 @@ services:
       options: {max-size: "20m", max-file: "3"}
 
   pacer:
+    profiles: [modem]
     image: v90modem-answerer
     pull_policy: never
     container_name: v90modem-pacer
@@ -51,6 +54,7 @@ services:
       options: {max-size: "20m", max-file: "3"}
 
   answerer:
+    profiles: [modem]
     build:
       context: ..
       dockerfile: Dockerfile

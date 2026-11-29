@@ -91,7 +91,9 @@ Each fax goes in one folder, named by its call id:
 | `<id>.tif` | The pages, as one multi-page TIFF |
 | `<id>.pdf` | The same pages as a PDF, made once the call ends |
 
-The folder is `deploy/fax/` with setup.sh.
+The folder is `deploy/fax/` with setup.sh. With setup.sh's **fax only**
+choice, Asterisk sends every call straight to the fax answerer, with the
+call's id in its AudioSocket UUID.
 
 Run by hand:
 
@@ -129,13 +131,18 @@ cd V90AnswererSoftModem
 
 It asks for everything it needs: this machine's address, whether modems
 call through an ATA or a SIP provider (or both), the ATA's account or the
-provider's details, ports, which optional modes to turn on (x2, V.92 PCM
-upstream, Quick Connect and V.8bis), and whether to take faxes on the same
-number (and the station name the fax sends, `SoftFax` by default). Then it
-writes the configuration, builds and starts the containers (Asterisk with
-the patched AudioSocket, the audio pacer, the modem answerer, and the fax
-answerer if faxes are on), checks them, and prints the settings to type
-into your ATA.
+provider's details, ports, and which optional modes to turn on (x2, V.92
+PCM upstream, Quick Connect and V.8bis). It also asks what answers the calls:
+
+| Choice | Calls are answered by | Containers |
+|---|---|---|
+| **a) Modem and fax** (default) | The modem; a fax is switched to the fax answerer automatically (see [Fax](#fax-on-the-same-number)) | Asterisk, pacer, modem answerer, fax answerer |
+| **b) Fax only** | The fax answerer, straight from Asterisk | Asterisk, fax answerer |
+| **c) Modem only** | The modem | Asterisk, pacer, modem answerer |
+
+With a fax, it asks for the station name the fax sends (`SoftFax` by
+default). Then it writes the configuration, builds and starts those
+containers, checks them, and prints the settings to type into your ATA.
 
 Afterwards:
 
@@ -216,7 +223,7 @@ It keeps these files in `deploy/generated/`:
 | `pjsip.conf` | Asterisk's SIP accounts: the ATA and the SIP provider |
 | `extensions.conf` | Which numbers reach the modem |
 | `rtp.conf` | The RTP audio port range |
-| `stack.env` | The internal AudioSocket ports, and the fax answerer's settings |
+| `stack.env` | The internal AudioSocket ports, which parts run (`COMPOSE_PROFILES`: `modem,fax`, `fax` or `modem`), and the fax answerer's settings |
 
 To change a modem option that setup.sh does not ask about, edit
 `deploy/generated/answerer.env` and run `./setup.sh restart`. Running
