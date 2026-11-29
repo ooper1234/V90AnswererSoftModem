@@ -447,8 +447,9 @@ EOF
             cat <<EOF
 
 [from-trunk]
-exten => _X.,1,Goto(modem,s,1)
-exten => _+X.,1,Goto(modem,s,1)
+; Whatever the provider puts in the request: a number, +number, or the
+; account's username (SignalWire sends calls to the SIP username).
+exten => _.,1,Goto(modem,s,1)
 exten => s,1,Goto(modem,s,1)
 EOF
         fi
