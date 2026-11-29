@@ -1,6 +1,7 @@
 #!/bin/sh
 # faxd, and beside it a loop that makes a PDF of each fax once it has ended
-# (its <id>.txt no longer says RECEIVING): <id>.tif -> <id>.pdf.
+# (its <id>.txt no longer says RECEIVING): <id>.tif -> <id>.pdf. faxd now
+# writes the PDF itself (with colour pages); this is for a fax it did not.
 #   run.sh --listen 127.0.0.1:9320 --dir /fax --id SoftFax
 DIR=/fax
 prev=

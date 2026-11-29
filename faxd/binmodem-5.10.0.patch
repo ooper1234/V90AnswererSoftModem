@@ -1,3 +1,5 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index a9e5fe8..fef6d0c 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -1,6 +1,6 @@
@@ -7,10 +9,12 @@
 +members = ["crates/at", "crates/datapump", "crates/dsp", "crates/fax", "crates/ec", "crates/gui", "crates/http", "crates/line", "crates/login", "crates/modem", "crates/ppp", "crates/proxy", "crates/sip", "crates/tcp", "crates/telemetry", "crates/telnet", "crates/transfer", "crates/v8", "crates/varc", "crates/terminal", "crates/review", "crates/faxd"]
  
  [workspace.package]
- version    = "5.5.0"
+ version    = "5.10.0"
+diff --git a/crates/fax/src/t30.rs b/crates/fax/src/t30.rs
+index 54d5917..e2a3c49 100644
 --- a/crates/fax/src/t30.rs
 +++ b/crates/fax/src/t30.rs
-@@ -805,14 +805,16 @@
+@@ -877,14 +877,16 @@ pub fn commands_jbig(fif: &[u8]) -> bool {
  
  /// An identification field: twenty characters, and the digits reversed.
  ///

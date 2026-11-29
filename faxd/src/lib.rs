@@ -10,6 +10,8 @@
 use dsp::Resampler;
 use fax::call::Phase;
 use fax::page::{Page, Resolution};
+use fax::pdf::Leaf;
+use fax::picture::Picture;
 use fax::t30::Modulation;
 use modem::FaxCall;
 use std::collections::VecDeque;
@@ -31,6 +33,9 @@ pub struct Session {
     scratch: Vec<f64>,
     out: VecDeque<f64>,
     pages: Vec<(usize, Page)>,
+    /// Greyscale and colour pages (T.4 Annex E JPEG). Each also comes out
+    /// as a page of ink and paper in `pages`, under the same number.
+    pictures: Vec<(usize, Picture)>,
     drive: f64,
 }
 
@@ -44,9 +49,29 @@ pub fn default_drive() -> f64 {
 }
 
 impl Session {
-    /// The answering fax: V.34 half-duplex offered when `v34`.
+    /// The answering fax: V.34 half-duplex offered when `v34`, and error
+    /// correction with JPEG (T.30 Annex E), so greyscale and colour pages can
+    /// come as well as black and white. `FAXD_COLOUR=0` offers black and white
+    /// only (and no error correction), as before.
     pub fn answer(identification: &str, v34: bool) -> Self {
-        let call = FaxCall::answer(FAX_FS, identification).offering(&MODULATIONS).with_v34(v34);
+        let colour = std::env::var("FAXD_COLOUR").map_or(true, |v| v != "0");
+        let call = FaxCall::answer(FAX_FS, identification)
+            .offering(&MODULATIONS)
+            .with_v34(v34)
+            .with_error_correction(colour)
+            .with_colour(colour);
+        Self::with(call)
+    }
+
+    /// A calling fax that sends pictures (greyscale or colour) where it can,
+    /// for tests: `pages[n]` goes to a far end that reads no JPEG.
+    pub fn originate_pictures(identification: &str, pages: Vec<Page>, pictures: Vec<Option<Picture>>, v34: bool) -> Self {
+        let call = FaxCall::originate_pages(FAX_FS, identification, pages)
+            .offering(&MODULATIONS)
+            .with_v34(v34)
+            .with_error_correction(true)
+            .with_colour(true)
+            .with_pictures(pictures);
         Self::with(call)
     }
 
@@ -64,6 +89,7 @@ impl Session {
             scratch: Vec::new(),
             out: VecDeque::new(),
             pages: Vec::new(),
+            pictures: Vec::new(),
             drive: default_drive(),
         }
     }
@@ -84,6 +110,9 @@ impl Session {
         }
         while let Some(page) = self.call.take_received() {
             self.pages.push(page);
+        }
+        while let Some(picture) = self.call.take_received_picture() {
+            self.pictures.push(picture);
         }
         (0..input.len())
             .map(|_| {
@@ -110,9 +139,33 @@ impl Session {
         &mut self.call
     }
 
-    /// Pages received so far, numbered from 1 in the call.
+    /// Black and white pages received so far, numbered from 1 in the call.
     pub fn pages(&self) -> &[(usize, Page)] {
         &self.pages
+    }
+
+    /// Greyscale and colour pages received so far, numbered in the call.
+    pub fn pictures(&self) -> &[(usize, Picture)] {
+        &self.pictures
+    }
+
+    /// Every page of the call, in the order it came, as one PDF: black and
+    /// white pages as T.6, greyscale and colour ones as the JPEG they arrived
+    /// in (in place of their ink copy). `None` with no pages.
+    pub fn pdf(&self) -> Option<Vec<u8>> {
+        let mut leaves: Vec<(usize, Leaf<'_>)> = self
+            .pages
+            .iter()
+            .filter(|(n, _)| !self.pictures.iter().any(|(m, _)| m == n))
+            .map(|(n, p)| (*n, Leaf::Ink(&p.lines, p.resolution)))
+            .chain(self.pictures.iter().map(|(n, p)| (*n, Leaf::Tone(p))))
+            .collect();
+        if leaves.is_empty() {
+            return None;
+        }
+        leaves.sort_by_key(|(n, _)| *n);
+        let leaves: Vec<Leaf<'_>> = leaves.into_iter().map(|(_, l)| l).collect();
+        Some(fax::pdf::document_of(&leaves))
     }
 
     /// What became of the call, for the results file.
@@ -122,7 +175,9 @@ impl Session {
         // confirmed: a sender that hangs up then (as most do) has sent its
         // fax, and the call is as good as done.
         let done = c.phase() == Phase::Done || c.phase() == Phase::AwaitingDisconnect;
-        let status = if done && !self.pages.is_empty() {
+        let extra = self.pictures.iter().filter(|(n, _)| !self.pages.iter().any(|(m, _)| m == n)).count();
+        let received = self.pages.len() + extra;
+        let status = if done && received > 0 {
             "SUCCESS"
         } else if c.phase() == Phase::Done {
             "NOPAGES"
@@ -139,8 +194,13 @@ impl Session {
             ("engine", "binmodem".to_owned()),
             ("status", status.to_owned()),
             ("statusstr", clean(&why)),
-            ("pages", self.pages.len().to_string()),
+            ("pages", received.to_string()),
         ];
+        let colour = self.pictures.iter().filter(|(_, p)| p.is_colour()).count();
+        if !self.pictures.is_empty() {
+            rows.push(("colourpages", colour.to_string()));
+            rows.push(("greypages", (self.pictures.len() - colour).to_string()));
+        }
         let rate = c.primary_rate().unwrap_or(c.rate());
         if rate > 0 {
             rows.push(("rate", rate.to_string()));
@@ -172,6 +232,9 @@ impl Session {
                 Resolution::Standard => "204x98",
                 Resolution::Fine => "204x196",
             }.to_owned()));
+        }
+        if c.error_correction() {
+            rows.push(("ecm", "1".to_owned()));
         }
         rows.push(("station", clean(c.identity())));
         rows

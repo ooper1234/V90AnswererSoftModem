@@ -70,3 +70,72 @@ fn a_group_3_fax_without_v34_still_arrives() {
     assert!(rows.contains(&("pages", "2".into())), "{rows:?}");
     assert!(rows.contains(&("modulation", "V.17".into())) && rows.contains(&("rate", "14400".into())), "{rows:?}");
 }
+
+/// A picture the width of the paper: bands of colour, or of grey when
+/// `colour` is false.
+fn picture(height: usize, colour: bool) -> fax::picture::Picture {
+    let rgb: Vec<u8> = (0..height)
+        .flat_map(|y| {
+            (0..WIDTH).flat_map(move |x| {
+                let band = (x / 216 + y / 100) % 4;
+                let c = [[220u8, 40, 40], [40, 160, 60], [40, 70, 200], [250, 250, 250]][band];
+                let g = [30u8, 110, 190, 250][band];
+                if colour { c } else { [g, g, g] }
+            })
+        })
+        .collect();
+    let p = fax::picture::Picture::of_rgb(WIDTH, &rgb);
+    if colour { p } else { p.lightness() }
+}
+
+fn tone_pages_arrive(v34: bool, colour: bool) {
+    let ink = vec![page(200, 4), page(200, 5)];
+    let pictures = vec![Some(picture(400, colour)), Some(picture(300, colour))];
+    let mut sender = Session::originate_pictures("5559999", ink, pictures.clone(), v34);
+    let mut answerer = Session::answer("5551000", true);
+    let took = run(&mut sender, &mut answerer, 4, 300.0);
+    let rows = answerer.results();
+    eprintln!("colour {colour}, V.34 {v34}: {took:.1} s, {rows:?}");
+    assert_eq!(answerer.phase(), Phase::Done, "{rows:?} trouble {:?}", answerer.call().trouble());
+    let got = answerer.pictures();
+    assert_eq!(got.len(), 2, "{rows:?}");
+    for ((_, g), want) in got.iter().zip(&pictures) {
+        let want = want.as_ref().unwrap();
+        assert_eq!(g.is_colour(), colour);
+        assert_eq!((g.width, g.height), (want.width, want.height));
+        assert!(!g.jpeg.is_empty(), "the JPEG as it arrived is kept");
+    }
+    assert!(rows.contains(&("pages", "2".into())), "{rows:?}");
+    let (c, g) = if colour { ("2", "0") } else { ("0", "2") };
+    assert!(rows.contains(&("colourpages", c.into())) && rows.contains(&("greypages", g.into())), "{rows:?}");
+    let pdf = answerer.pdf().expect("a PDF");
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.matches("/DCTDecode").count(), 2, "two JPEG pages");
+    assert_eq!(text.matches("/CCITTFaxDecode").count(), 0, "no ink copies");
+    std::fs::write(std::env::temp_dir().join(format!("faxd-colour-{colour}-v34-{v34}.pdf")), &pdf).unwrap();
+}
+
+#[test]
+fn colour_pages_arrive_at_v34() {
+    tone_pages_arrive(true, true);
+}
+
+#[test]
+fn greyscale_pages_arrive_at_v34() {
+    tone_pages_arrive(true, false);
+}
+
+#[test]
+fn colour_pages_arrive_at_v17() {
+    tone_pages_arrive(false, true);
+}
+
+#[test]
+fn colour_can_be_turned_off() {
+    // SAFETY: tests in this file that read FAXD_COLOUR run in their own
+    // process only through this one.
+    unsafe { std::env::set_var("FAXD_COLOUR", "0") };
+    let a = Session::answer("5551000", true);
+    unsafe { std::env::remove_var("FAXD_COLOUR") };
+    assert!(!a.call().error_correction());
+}

@@ -4,7 +4,8 @@
 //! tone. Each connection is one fax call: BinModem's answering fax, V.34
 //! half-duplex offered. Results go in `<dir>/<call id>.txt` (written first
 //! with `status=RECEIVING`, which is how the dialplan knows this end took the
-//! call) and the pages in `<dir>/<call id>.tif`.
+//! call), the black and white pages in `<dir>/<call id>.tif`, and every page,
+//! greyscale and colour ones as JPEG, in `<dir>/<call id>.pdf`.
 //!
 //! ```text
 //! faxd [--listen 127.0.0.1:9120] [--dir /monitor/fax] [--id "5551000"] [--no-v34]
@@ -248,6 +249,13 @@ fn serve(mut s: TcpStream, cfg: &Config) -> Result<(), String> {
     if !pages.is_empty() {
         let tif = cfg.dir.join(format!("{name}.tif"));
         put(&tif, &tiff(&pages)).map_err(|e| format!("{}: {e}", tif.display()))?;
+    }
+    // The PDF of every page, colour and greyscale ones too (the TIFF has the
+    // black and white ones only). Written here, so the converter beside
+    // faxd finds it already made.
+    if let Some(pdf) = session.pdf() {
+        let path = cfg.dir.join(format!("{name}.pdf"));
+        put(&path, &pdf).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     put(&txt, results_text(&rows).as_bytes()).map_err(|e| format!("{}: {e}", txt.display()))?;
     Ok(())

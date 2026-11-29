@@ -77,19 +77,24 @@ recorded modem calls, and it never fired on one.
 | V.17 | up to 14 400 | Live-tested |
 | V.29, V.27 ter | 9 600, 4 800 | Simulation-tested |
 
+It offers error correction (ECM) and JPEG (T.30 Annex E), so greyscale and
+colour faxes arrive in greyscale and colour. `FAXD_COLOUR=0` turns that off
+(black and white only, no ECM, as before 5.10.0). Colour and greyscale are
+simulation-tested at V.34 and V.17.
+
 `faxd` uses the fax engine of [BinModem](https://github.com/CasualArclamp/BinModem)
-5.5.0 (T.30 with ECM). Its source is in [faxd/](faxd/). The Docker build
-fetches BinModem at its `v5.5.0` tag, checks the commit, and applies
-`faxd/binmodem-5.5.0.patch`. That patch adds `faxd` to the workspace and lets
+5.10.0 (T.30 with ECM). Its source is in [faxd/](faxd/). The Docker build
+fetches BinModem at its `v5.10.0` tag, checks the commit, and applies
+`faxd/binmodem-5.10.0.patch`. That patch adds `faxd` to the workspace and lets
 the station name contain letters.
 
 Each fax goes in one folder, named by its call id:
 
 | File | Holds |
 |---|---|
-| `<id>.txt` | `status` (SUCCESS, NOPAGES, FAILED or HUNGUP; RECEIVING while the call lasts), pages, `modulation` and `rate` (V.34 adds symbol rate, SNR and retrains), resolution, and the sender's `station` |
-| `<id>.tif` | The pages, as one multi-page TIFF |
-| `<id>.pdf` | The same pages as a PDF, made once the call ends |
+| `<id>.txt` | `status` (SUCCESS, NOPAGES, FAILED or HUNGUP; RECEIVING while the call lasts), pages, `modulation` and `rate` (V.34 adds symbol rate, SNR and retrains), resolution, `ecm`, `colourpages`/`greypages` when some came in tone, and the sender's `station` |
+| `<id>.tif` | The black and white pages, as one multi-page TIFF |
+| `<id>.pdf` | Every page as a PDF, greyscale and colour ones as the JPEG they came in, made once the call ends |
 
 The folder is `deploy/fax/` with setup.sh. With setup.sh's **fax only**
 choice, Asterisk sends every call straight to the fax answerer, with the
@@ -385,7 +390,7 @@ V.34, V.42, V.90/V.92.
 
 GNU GPL v3; see `LICENSE`. The vendored BinModem is GPL-3.0-or-later; its
 license and notices are in `third_party/BinModem/`. The fax answerer is
-built on BinModem 5.5.0, which is also GPL-3.0-or-later. BinModem upstream:
+built on BinModem 5.10.0, which is also GPL-3.0-or-later. BinModem upstream:
 https://github.com/CasualArclamp/BinModem
 
 The optional SLiRP backend has its own license. This product includes
