@@ -192,6 +192,10 @@ questions() {
         ask TRUNK_AUTH_USER "Authentication username" "${TRUNK_AUTH_USER:-$TRUNK_USER}"
         ask_password TRUNK_PASS "Account password"
         ask_yes TRUNK_REGISTER "Register with the provider (needed for most accounts)?" "${TRUNK_REGISTER:-y}"
+        local srtp_def=n
+        case $TRUNK_HOST in *signalwire*) srtp_def=y ;; esac
+        info "Some providers encrypt the call's audio (SRTP): SignalWire does, Callcentric does not."
+        ask_yes TRUNK_SRTP "Does the provider encrypt the audio (SRTP)?" "${TRUNK_SRTP:-$srtp_def}"
         ask PUBLIC_IP "This network's public internet address, if this server is behind a router (blank if not)" "${PUBLIC_IP-}"
         info "Every call the provider sends is answered here."
     else
@@ -253,7 +257,7 @@ write_configs() {
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
-                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID; do
+                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
@@ -372,6 +376,7 @@ disallow=all
 allow=ulaw
 outbound_auth=trunk-auth
 aors=trunk
+$( [ "${TRUNK_SRTP:-n}" = y ] && echo "media_encryption=sdes" || echo "; plain RTP (media_encryption=sdes for a provider that encrypts)" )
 from_user=$TRUNK_USER
 from_domain=$host
 direct_media=no
@@ -449,7 +454,10 @@ EOF
 [from-trunk]
 ; Whatever the provider puts in the request: a number, +number, or the
 ; account's username (SignalWire sends calls to the SIP username).
-exten => _.,1,Goto(modem,s,1)
+exten => _X.,1,Goto(modem,s,1)
+exten => _+X.,1,Goto(modem,s,1)
+exten => _[a-zA-Z].,1,Goto(modem,s,1)
+exten => _[a-zA-Z],1,Goto(modem,s,1)
 exten => s,1,Goto(modem,s,1)
 EOF
         fi
