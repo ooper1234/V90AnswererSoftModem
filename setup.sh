@@ -222,6 +222,27 @@ questions() {
         X2=${X2:-y}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
     fi
 
+    if [ "$MODEM" = y ]; then
+        echo; section "Dial-up login"
+        info "Without a login, any caller's PPP connects straight away (blank username and"
+        info "password in the dialer). With one, PPP asks for it (PAP) and refuses any other."
+        ask_yes PPP_LOGIN "Require a username and password for PPP?" "${PPP_LOGIN:-n}"
+        if [ "$PPP_LOGIN" = y ]; then
+            ask PPP_USER "PPP username" "${PPP_USER:-dialup}"
+            [[ $PPP_USER =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] || die "Use letters, digits, '.', '_', '@' or '-' in the PPP username."
+            while true; do
+                ask_password PPP_PASSWORD "PPP password"
+                [[ $PPP_PASSWORD =~ ^[^\'[:cntrl:]]{1,64}$ ]] && break
+                warn "Use up to 64 characters, without ' or control characters."
+                PPP_PASSWORD=
+            done
+        else
+            PPP_USER=; PPP_PASSWORD=
+        fi
+    else
+        PPP_LOGIN=${PPP_LOGIN:-n}
+    fi
+
     if [ "$FAX" = y ]; then
         echo; section "Fax"
         info "The fax answerer takes V.34 (Super G3, up to 33600), V.17, V.29 and V.27 ter,"
@@ -239,6 +260,10 @@ summary() {
     [ "$USE_TRUNK" = y ] && info "SIP provider        $TRUNK_USER @ $TRUNK_HOST (register: $TRUNK_REGISTER)"
     info "Ports               SIP $SIP_PORT/udp, RTP $RTP_START-$RTP_END/udp"
     if [ "$MODEM" = y ]; then info "Modes               x2 $X2, V.92 PCM upstream $PCM_UP, Quick Connect $QC, V.8bis $V8BIS"; fi
+    if [ "$MODEM" = y ]; then
+        if [ "$PPP_LOGIN" = y ]; then info "Dial-up login       username $PPP_USER (password set)"
+        else info "Dial-up login       none (any caller connects)"; fi
+    fi
     case $LINE_MODE in
         both) info "Answers             modems and faxes (a fax is switched to the fax answerer)" ;;
         fax) info "Answers             faxes only" ;;
@@ -257,7 +282,8 @@ write_configs() {
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
-                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID; do
+                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID \
+                 PPP_LOGIN PPP_USER PPP_PASSWORD; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
@@ -294,6 +320,10 @@ V92_PCM_ECHO=$(yes1 "$PCM_UP")
 # A fax's V.8 call menu is left unanswered and handed to the fax answerer.
 V90_FAX_HANDOFF=$( [ "$LINE_MODE" = both ] && echo 1 || echo 0 )
 EOF
+    # The dial-up login, single-quoted so Compose takes it as it is.
+    if [ "$MODEM" = y ] && [ "$PPP_LOGIN" = y ]; then
+        printf "# PPP asks callers for this login (PAP).\nPPP_USER='%s'\nPPP_PASSWORD='%s'\n" "$PPP_USER" "$PPP_PASSWORD" >> "$GEN/answerer.env"
+    fi
 
     cat > "$GEN/rtp.conf" <<EOF
 [general]
@@ -527,7 +557,10 @@ instructions() {
         info "$RTP_START-$RTP_END to $LAN_IP, and turn off the router's SIP ALG."
     fi
     info "Open the same UDP ports in this machine's firewall if it has one."
-    if [ "${MODEM:-y}" = y ]; then info "Dial-up clients: no username or password; set DNS to 10.0.2.3."; fi
+    if [ "${MODEM:-y}" = y ]; then
+        if [ "${PPP_LOGIN:-n}" = y ]; then info "Dial-up clients: username $PPP_USER and the PPP password you chose; set DNS to 10.0.2.3."
+        else info "Dial-up clients: no username or password; set DNS to 10.0.2.3."; fi
+    fi
     if [ "${FAX:-n}" = y ]; then
         info "Faxes are saved in $DEPLOY/fax/ as PDFs"
         info "(<call id>.pdf, with <call id>.txt saying how the call went)."

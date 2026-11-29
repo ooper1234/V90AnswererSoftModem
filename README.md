@@ -132,7 +132,8 @@ cd V90AnswererSoftModem
 It asks for everything it needs: this machine's address, whether modems
 call through an ATA or a SIP provider (or both), the ATA's account or the
 provider's details, ports, and which optional modes to turn on (x2, V.92
-PCM upstream, Quick Connect and V.8bis). It also asks what answers the calls:
+PCM upstream, Quick Connect and V.8bis), and whether PPP callers must log in
+with a username and password. It also asks what answers the calls:
 
 | Choice | Calls are answered by | Containers |
 |---|---|---|
@@ -251,6 +252,7 @@ option on and `0` off.
 | `ECHO_TAPS` | `256` | Length of the echo canceller |
 | `V90_FAX_HANDOFF` | asked (fax) | Leave a fax's V.8 call menu for the fax answerer (see [Fax](#fax-on-the-same-number)) |
 | `V90_FAX_HANDOFF_DIR` | `/handoff` | Where that hand-over is marked for the pacer |
+| `PPP_USER`, `PPP_PASSWORD` | asked (login) | With SLiRP: the PAP login PPP callers must give; unset means no login |
 
 ### Command-line options
 
@@ -315,7 +317,9 @@ On the ATA's modem port:
 
 From Windows, create a **Dial-up** connection on the modem and dial the
 modem number (`*995551000` on a PAP2). No username or password is needed
-with the default SLiRP backend. Set the connection's DNS to `10.0.2.3`.
+with the default SLiRP backend, unless you chose a dial-up login in
+`setup.sh`: then enter that username and password. Set the connection's DNS
+to `10.0.2.3`.
 
 To make a modem prefer V.90, add an extra initialisation command such as:
 
@@ -335,7 +339,10 @@ connection with [Multilink PPP](scripts/multilink/README.md).
 
 - **SLiRP (default):** userspace, no root or kernel PPP needed. Callers get
   `10.0.2.15` and DNS `10.0.2.3`; traffic leaves through the server's own
-  internet connection. No login.
+  internet connection. No login, unless `PPP_USER` and `PPP_PASSWORD` are
+  set in the answerer's environment (`setup.sh` asks): then PPP requires
+  PAP with that username and password, and refuses any other ("Login
+  incorrect").
 - **Native pppd:** on a host with `/dev/ppp`, leave out `--pppd` and run as
   root with your own addresses (`--local-ip`, `--peer-ip`, `--dns1`).
   `--auth` requires PAP secrets. Set up IP forwarding and NAT yourself.
