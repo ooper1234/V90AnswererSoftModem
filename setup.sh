@@ -4,8 +4,10 @@
 # answerer on the same number, in Docker.
 #
 #   ./setup.sh             ask everything (modems and faxes, faxes only, or modems
-#                          only), write the configs, build and start
+#                          only), write the configs, build and start; run again to
+#                          change answers, or to rebuild and start with the same ones
 #   ./setup.sh status      what is running, SIP registrations, recent calls and faxes
+#                          (--show-password also shows the ATA and PPP passwords)
 #   ./setup.sh logs        follow the logs (Ctrl-C to stop)
 #   ./setup.sh restart     restart the stack (and apply edited config files)
 #   ./setup.sh stop        stop the stack
@@ -34,6 +36,17 @@ ask() {
     printf -v "$var" '%s' "${ans:-$def}"
 }
 
+# ask_check VAR "Question" default regex "what is allowed": asks again until
+# the answer fits, instead of stopping the whole setup over a typo.
+ask_check() {
+    local var=$1 q=$2 def=$3 re=$4 msg=$5
+    while true; do
+        ask "$var" "$q" "$def"
+        [[ ${!var} =~ $re ]] && return
+        warn "$msg"
+    done
+}
+
 # ask_yes VAR "Question" y|n
 ask_yes() {
     local var=$1 q=$2 def=$3 ans
@@ -44,7 +57,35 @@ ask_yes() {
             [Yy]*) printf -v "$var" y; return ;;
             [Nn]*) printf -v "$var" n; return ;;
         esac
+        warn "Please answer y (yes) or n (no), or press Enter for the one in capitals."
     done
+}
+
+# ask_choice VAR "Question" default letters...: one of the letters shown
+ask_choice() {
+    local var=$1 q=$2 def=$3 _choice l; shift 3
+    while true; do
+        ask _choice "$q" "$def"
+        for l in "$@"; do
+            if [ "${_choice,,}" = "$l" ]; then printf -v "$var" '%s' "$l"; return; fi
+        done
+        warn "Please type one of: $*"
+    done
+}
+
+IPV4='^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$'
+CIDR='^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])/([0-9]|[12][0-9]|3[0-2])$'
+HOST='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$'
+
+private_ip() { [[ $1 =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
+
+# This network's public address, asked of a public "what is my IP" service.
+# Only a suggestion: the person setting up can type another.
+detect_public_ip() {
+    local ip=""
+    if command -v curl >/dev/null 2>&1; then ip=$(curl -fsS -m 5 https://api.ipify.org 2>/dev/null || true)
+    elif command -v wget >/dev/null 2>&1; then ip=$(wget -qO- -T 5 https://api.ipify.org 2>/dev/null || true); fi
+    [[ $ip =~ $IPV4 ]] && echo "$ip"
 }
 
 # section "Title": a heading numbered in the order the sections are shown
@@ -78,8 +119,32 @@ ask_secret() {
 valid_port() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]; }
 
 port_busy() { # proto port
+    # Ports our own running stack holds are not in anyone's way.
+    [ -n "${OURS:-}" ] && return 1
     local flag; [ "$1" = udp ] && flag=-lun || flag=-ltn
     ss $flag 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$2\$"
+}
+
+# The ports that follow from the three that are asked.
+derive_ports() {
+    RTP_END=$((RTP_START + 99)); ANSWERER_PORT=$((PACER_PORT + 1)); FAX_PORT=$((PACER_PORT + 2))
+}
+
+# Why the chosen ports cannot be used, or nothing if they can.
+ports_problem() {
+    local p
+    for p in "$SIP_PORT" "$RTP_START" "$PACER_PORT"; do
+        valid_port "$p" || { echo "$p is not a usable port (use 1024-65535)."; return; }
+    done
+    [ "$RTP_START" -le 65436 ] || { echo "The RTP ports must start at 65436 or lower (100 are used)."; return; }
+    derive_ports
+    port_busy udp "$SIP_PORT" && { echo "UDP port $SIP_PORT is already in use (another SIP server or phone app?)."; return; }
+    if [ "$MODEM" = y ]; then
+        port_busy tcp "$PACER_PORT" && { echo "TCP port $PACER_PORT is already in use."; return; }
+        port_busy tcp "$ANSWERER_PORT" && { echo "TCP port $ANSWERER_PORT is already in use."; return; }
+    fi
+    if [ "$FAX" = y ]; then port_busy tcp "$FAX_PORT" && { echo "TCP port $FAX_PORT is already in use."; return; }; fi
+    return 0
 }
 
 find_docker() {
@@ -91,13 +156,21 @@ find_docker() {
             sudo apt-get update
             sudo apt-get install -y docker.io docker-compose-v2 2>/dev/null \
                 || sudo apt-get install -y docker.io docker-compose
+            sudo systemctl enable --now docker 2>/dev/null || true
         else
-            die "Install Docker and the compose plugin, then run ./setup.sh again."
+            die "Install Docker and the compose plugin (https://docs.docker.com/engine/install/), then run ./setup.sh again."
         fi
     fi
     if docker info >/dev/null 2>&1; then DOCKER=(docker)
     elif sudo docker info >/dev/null 2>&1; then DOCKER=(sudo docker)
-    else die "Docker is installed but not running (try: sudo systemctl start docker)."; fi
+    elif command -v systemctl >/dev/null 2>&1; then
+        warn "Docker is installed but not running."
+        local yn; ask_yes yn "Start Docker now (needs sudo)?" y
+        [ "$yn" = y ] || die "Docker must be running. Start it and run ./setup.sh again."
+        sudo systemctl enable --now docker || die "Docker would not start (see: sudo systemctl status docker)."
+        sleep 2
+        if docker info >/dev/null 2>&1; then DOCKER=(docker); else DOCKER=(sudo docker); fi
+    else die "Docker is installed but not running. Start it and run ./setup.sh again."; fi
     if "${DOCKER[@]}" compose version >/dev/null 2>&1; then COMPOSE=("${DOCKER[@]}" compose)
     elif command -v docker-compose >/dev/null 2>&1; then
         if [ "${DOCKER[0]}" = sudo ]; then COMPOSE=(sudo docker-compose); else COMPOSE=(docker-compose); fi
@@ -141,24 +214,28 @@ questions() {
     ask_yes USE_ATA "Do you want a local ATA line?" "${USE_ATA:-y}"
     if [ "$USE_ATA" = y ]; then
         info "The ATA's SIP account: you will type these into the ATA."
-        ask ATA_USER "SIP username for the ATA" "${ATA_USER:-modem1}"
-        [[ $ATA_USER =~ ^[A-Za-z0-9_.-]+$ ]] || die "Use letters, digits, '.', '_' or '-' in the username."
+        ask_check ATA_USER "SIP username for the ATA" "${ATA_USER:-modem1}" '^[A-Za-z0-9_.-]{1,32}$' \
+            "Use letters, digits, '.', '_' or '-' in the username."
+        ATA_PASS_MADE=n
+        [ -z "${ATA_PASS:-}" ] && ATA_PASS_MADE=y
         ask_secret ATA_PASS "SIP password for the ATA"
-        ask MODEM_NUMBER "Number the modem or fax machine dials" "${MODEM_NUMBER:-5551000}"
-        [[ $MODEM_NUMBER =~ ^[0-9]+$ ]] || die "The number must be digits."
+        ask_check MODEM_NUMBER "Number the modem or fax machine dials" "${MODEM_NUMBER:-5551000}" '^[0-9]{1,20}$' \
+            "The number must be digits only."
     fi
 
     echo; section "This server"
-    ask LAN_IP "This server's address on your network" "${LAN_IP:-$lan_ip}"
-    if [ "$USE_ATA" = y ]; then
-        ask LAN_NET "Your local network (devices allowed to register as an ATA)" "${LAN_NET:-${lan_net:-192.168.1.0/24}}"
-    else
-        ask LAN_NET "Your local network" "${LAN_NET:-${lan_net:-192.168.1.0/24}}"
-    fi
+    info "Found: ${lan_ip:-no address} on ${lan_net:-an unknown network}. Press Enter if that is right."
+    ask_check LAN_IP "This server's address on your network" "${LAN_IP:-$lan_ip}" "$IPV4" \
+        "Type an IPv4 address, such as 192.168.1.50."
+    local net_q="Your local network"
+    [ "$USE_ATA" = y ] && net_q="Your local network (devices allowed to register as an ATA)"
+    ask_check LAN_NET "$net_q" "${LAN_NET:-${lan_net:-192.168.1.0/24}}" "$CIDR" \
+        "Type a network with its size, such as 192.168.1.0/24."
 
     echo; section "What answers the calls"
-    info "a) modems and faxes on one number: every call is answered as a modem call,"
-    info "   and a fax (its calling tone or V.8 call menu) is switched to the fax answerer"
+    info "a) modems and faxes on one number (recommended): every call is answered as a"
+    info "   modem call, and a fax (its calling tone or V.8 call menu) is switched to the"
+    info "   fax answerer"
     info "b) faxes only: every call is a fax"
     info "c) modems only"
     local mode_def=a m
@@ -168,56 +245,129 @@ questions() {
         both) mode_def=a ;;
         *) [ "${FAX:-y}" = n ] && mode_def=c ;;   # settings from before the line modes
     esac
-    while true; do
-        ask m "Answer with a, b or c" "$mode_def"
-        case $m in
-            [Aa]) LINE_MODE=both; break ;;
-            [Bb]) LINE_MODE=fax; break ;;
-            [Cc]) LINE_MODE=modem; break ;;
-        esac
-    done
+    ask_choice m "Answer with a, b or c" "$mode_def" a b c
+    case $m in a) LINE_MODE=both ;; b) LINE_MODE=fax ;; c) LINE_MODE=modem ;; esac
     line_flags
 
     echo; section "A SIP provider"
     info "A phone number people dial from anywhere, from a SIP provider."
     local trunk_def=${USE_TRUNK:-n}
     [ "$USE_ATA" = n ] && [ -z "${USE_TRUNK:-}" ] && trunk_def=y
-    ask_yes USE_TRUNK "Use a SIP provider?" "$trunk_def"
-    [ "$USE_ATA" = y ] || [ "$USE_TRUNK" = y ] || die "Calls need a way in: choose a local ATA line, a SIP provider, or both."
+    while true; do
+        ask_yes USE_TRUNK "Use a SIP provider?" "$trunk_def"
+        [ "$USE_ATA" = y ] || [ "$USE_TRUNK" = y ] && break
+        warn "Calls need a way in: with no local ATA line, a SIP provider is needed."
+        trunk_def=y
+    done
     if [ "$USE_TRUNK" = y ]; then
-        info "From your provider's account page:"
-        ask TRUNK_HOST "Provider's SIP server (host or host:port)" "${TRUNK_HOST-}"
-        [ -n "$TRUNK_HOST" ] || die "The provider's SIP server is needed."
-        ask TRUNK_USER "Account username / number" "${TRUNK_USER-}"
-        ask TRUNK_AUTH_USER "Authentication username" "${TRUNK_AUTH_USER:-$TRUNK_USER}"
-        ask_password TRUNK_PASS "Account password"
-        ask_yes TRUNK_REGISTER "Register with the provider (needed for most accounts)?" "${TRUNK_REGISTER:-y}"
-        local srtp_def=n
-        case $TRUNK_HOST in *signalwire*) srtp_def=y ;; esac
-        info "Some providers encrypt the call's audio (SRTP): SignalWire does, Callcentric does not."
-        ask_yes TRUNK_SRTP "Does the provider encrypt the audio (SRTP)?" "${TRUNK_SRTP:-$srtp_def}"
-        ask PUBLIC_IP "This network's public internet address, if this server is behind a router (blank if not)" "${PUBLIC_IP-}"
+        info "a) SignalWire   b) Callcentric   c) another provider"
+        local prov_def=c p
+        case ${TRUNK_PROVIDER:-${TRUNK_HOST:-}} in
+            signalwire|*signalwire*) prov_def=a ;;
+            callcentric|*callcentric*) prov_def=b ;;
+        esac
+        ask_choice p "Which provider?" "$prov_def" a b c
+        case $p in
+            a)
+                TRUNK_PROVIDER=signalwire
+                info "From your SignalWire space: the SIP domain, and a SIP endpoint's"
+                info "username and password."
+                local sw_def=${TRUNK_HOST-}
+                [[ $sw_def == *signalwire* ]] || sw_def=""
+                ask_check TRUNK_HOST "SIP domain (such as yourspace.sip.signalwire.com)" "$sw_def" '^[A-Za-z0-9-]+\.sip\.signalwire\.com(:[0-9]{1,5})?$' \
+                    "That is the part ending in .sip.signalwire.com."
+                ask_check TRUNK_USER "SIP endpoint username" "${TRUNK_USER-}" '^[^[:space:]@:]+$' \
+                    "The username is needed (no spaces, @ or :)."
+                TRUNK_AUTH_USER=$TRUNK_USER
+                ask_password TRUNK_PASS "SIP endpoint password"
+                TRUNK_REGISTER=y; TRUNK_SRTP=y
+                ;;
+            b)
+                TRUNK_PROVIDER=callcentric
+                info "From your Callcentric account: your 1777 number and its SIP password"
+                info "(the SIP password, not the website one)."
+                TRUNK_HOST=sip.callcentric.net
+                ask_check TRUNK_USER "Callcentric number (1777...)" "${TRUNK_USER-}" '^1777[0-9]{7}(1[0-9]{2})?$' \
+                    "That is 1777 and 7 digits (and an extension's 3 digits after, if you use one)."
+                TRUNK_AUTH_USER=$TRUNK_USER
+                ask_password TRUNK_PASS "SIP password"
+                TRUNK_REGISTER=y; TRUNK_SRTP=n
+                ;;
+            c)
+                TRUNK_PROVIDER=other
+                info "From your provider's account page:"
+                ask_check TRUNK_HOST "Provider's SIP server (host or host:port)" "${TRUNK_HOST-}" "$HOST" \
+                    "Type a server name such as sip.example.com, or sip.example.com:5060."
+                ask_check TRUNK_USER "Account username / number" "${TRUNK_USER-}" '^[^[:space:]@:]+$' \
+                    "The username is needed (no spaces, @ or :)."
+                ask_check TRUNK_AUTH_USER "Authentication username (often the same)" "${TRUNK_AUTH_USER:-$TRUNK_USER}" '^[^[:space:]]+$' \
+                    "The authentication username is needed (no spaces)."
+                ask_password TRUNK_PASS "Account password"
+                ask_yes TRUNK_REGISTER "Register with the provider (needed for most accounts)?" "${TRUNK_REGISTER:-y}"
+                info "Some providers encrypt the call's audio (SRTP). If calls ring but never"
+                info "answer, run setup again and change this."
+                ask_yes TRUNK_SRTP "Does the provider encrypt the audio (SRTP)?" "${TRUNK_SRTP:-n}"
+                ;;
+        esac
+        if private_ip "$LAN_IP"; then
+            local pub_def=${PUBLIC_IP-}
+            if [ -z "$pub_def" ]; then
+                info "Looking up this network's public address..."
+                pub_def=$(detect_public_ip || true)
+            fi
+            info "This server is behind a router, so the provider needs your public address."
+            info "Type none if the router does not change addresses (rare)."
+            ask_check PUBLIC_IP "Public internet address" "$pub_def" "$IPV4|$HOST|^none$" \
+                "Type an IPv4 address such as 203.0.113.7, a host name, or none."
+        else
+            ask_check PUBLIC_IP "Public internet address (none if this server has its own)" "${PUBLIC_IP:-none}" "$IPV4|$HOST|^none$" \
+                "Type an IPv4 address, a host name, or none."
+        fi
+        [ "$PUBLIC_IP" = none ] && PUBLIC_IP=""
         info "Every call the provider sends is answered here."
     else
         PUBLIC_IP=""
     fi
 
     echo; section "Ports"
-    ask SIP_PORT "SIP port (UDP)" "${SIP_PORT:-5060}"
-    ask RTP_START "First RTP audio port (UDP; 100 are used)" "${RTP_START:-10000}"
-    ask PACER_PORT "Internal AudioSocket port" "${PACER_PORT:-9310}"
-    for p in "$SIP_PORT" "$RTP_START" "$PACER_PORT"; do valid_port "$p" || die "$p is not a usable port (1024-65535)."; done
-    RTP_END=$((RTP_START + 99)); ANSWERER_PORT=$((PACER_PORT + 1)); FAX_PORT=$((PACER_PORT + 2))
+    SIP_PORT=${SIP_PORT:-5060}; RTP_START=${RTP_START:-10000}; PACER_PORT=${PACER_PORT:-9310}
+    derive_ports
+    info "SIP $SIP_PORT (UDP), call audio $RTP_START-$RTP_END (UDP), internal $PACER_PORT-$FAX_PORT (TCP)."
+    local problem keep
+    problem=$(ports_problem || true)
+    if [ -z "$problem" ]; then
+        ask_yes keep "Use these ports?" y
+    else
+        warn "$problem"
+        keep=n
+    fi
+    while [ "$keep" = n ]; do
+        ask_check SIP_PORT "SIP port (UDP)" "$SIP_PORT" '^[0-9]+$' "Type a port number."
+        ask_check RTP_START "First call audio port (UDP; 100 are used)" "$RTP_START" '^[0-9]+$' "Type a port number."
+        ask_check PACER_PORT "First internal port (TCP; 3 are used)" "$PACER_PORT" '^[0-9]+$' "Type a port number."
+        problem=$(ports_problem || true)
+        if [ -z "$problem" ]; then keep=y; else warn "$problem"; fi
+    done
+    derive_ports
 
     if [ "$MODEM" = y ]; then
         echo; section "Modem modes"
         info "V.90, V.34, V.32bis, V.22bis, V.23, Bell 103, V.21 and HST are always on."
-        ask_yes X2 "U.S. Robotics x2 (56k; needs a u-law line)" "${X2:-y}"
-        ask_yes PCM_UP "V.92 PCM upstream (faster uploads; experimental)" "${PCM_UP:-y}"
-        ask_yes QC "V.92 Quick Connect (faster reconnects)" "${QC:-y}"
-        info "V.8bis is another way for modems to start a call. Callers connect without it;"
-        info "turning it on is experimental and has not been tested on live calls."
-        ask_yes V8BIS "V.8bis answering (experimental)" "${V8BIS:-n}"
+        X2=${X2:-y}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
+        onoff() { [ "$1" = y ] && echo on || echo off; }
+        info "Now: x2 $(onoff "$X2"), V.92 PCM upstream $(onoff "$PCM_UP"), Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")."
+        local same=n
+        [ "$X2$PCM_UP$QC$V8BIS" = yyyn ] && same=y
+        [ "$same" = y ] && info "(These are the recommended settings.)"
+        ask_yes keep "Keep these?" y
+        if [ "$keep" = n ]; then
+            ask_yes X2 "U.S. Robotics x2 (56k; needs a u-law line)" "$X2"
+            ask_yes PCM_UP "V.92 PCM upstream (faster uploads; experimental)" "$PCM_UP"
+            ask_yes QC "V.92 Quick Connect (faster reconnects)" "$QC"
+            info "V.8bis is another way for modems to start a call. Callers connect without it;"
+            info "turning it on is experimental and has not been tested on live calls."
+            ask_yes V8BIS "V.8bis answering (experimental)" "$V8BIS"
+        fi
     else
         X2=${X2:-y}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
     fi
@@ -225,11 +375,11 @@ questions() {
     if [ "$MODEM" = y ]; then
         echo; section "Dial-up login"
         info "Without a login, any caller's PPP connects straight away (blank username and"
-        info "password in the dialer). With one, PPP asks for it (PAP) and refuses any other."
+        info "password in the dialer). With one, PPP asks for it and refuses any other."
         ask_yes PPP_LOGIN "Require a username and password for PPP?" "${PPP_LOGIN:-n}"
         if [ "$PPP_LOGIN" = y ]; then
-            ask PPP_USER "PPP username" "${PPP_USER:-dialup}"
-            [[ $PPP_USER =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] || die "Use letters, digits, '.', '_', '@' or '-' in the PPP username."
+            ask_check PPP_USER "PPP username" "${PPP_USER:-dialup}" '^[A-Za-z0-9_.@-]{1,64}$' \
+                "Use letters, digits, '.', '_', '@' or '-' in the PPP username."
             while true; do
                 ask_password PPP_PASSWORD "PPP password"
                 [[ $PPP_PASSWORD =~ ^[^\'[:cntrl:]]{1,64}$ ]] && break
@@ -247,8 +397,8 @@ questions() {
         echo; section "Fax"
         info "The fax answerer takes V.34 (Super G3, up to 33600), V.17, V.29 and V.27 ter,"
         info "and saves each fax as a PDF."
-        ask FAX_ID "Station name the fax sends to callers (up to 20 characters)" "${FAX_ID:-SoftFax}"
-        [[ $FAX_ID =~ ^[A-Za-z0-9\ +._-]{1,20}$ ]] || die "Use up to 20 letters, digits, spaces or + . _ - in the station name."
+        ask_check FAX_ID "Station name the fax sends to callers (up to 20 characters)" "${FAX_ID:-SoftFax}" '^[A-Za-z0-9 +._-]{1,20}$' \
+            "Use up to 20 letters, digits, spaces or + . _ - in the station name."
     fi
 }
 
@@ -257,7 +407,7 @@ summary() {
     info "Server address      $LAN_IP (local network $LAN_NET)"
     [ -n "$PUBLIC_IP" ] && info "Public address      $PUBLIC_IP"
     [ "$USE_ATA" = y ] && info "ATA account         $ATA_USER, modem dials $MODEM_NUMBER"
-    [ "$USE_TRUNK" = y ] && info "SIP provider        $TRUNK_USER @ $TRUNK_HOST (register: $TRUNK_REGISTER)"
+    [ "$USE_TRUNK" = y ] && info "SIP provider        $TRUNK_USER @ $TRUNK_HOST (register: $TRUNK_REGISTER, encrypted audio: $TRUNK_SRTP)"
     info "Ports               SIP $SIP_PORT/udp, RTP $RTP_START-$RTP_END/udp"
     if [ "$MODEM" = y ]; then info "Modes               x2 $X2, V.92 PCM upstream $PCM_UP, Quick Connect $QC, V.8bis $V8BIS"; fi
     if [ "$MODEM" = y ]; then
@@ -282,7 +432,7 @@ write_configs() {
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
-                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID \
+                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID \
                  PPP_LOGIN PPP_USER PPP_PASSWORD; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
@@ -421,6 +571,10 @@ type=identify
 endpoint=trunk
 match=$host
 EOF
+            # Callcentric sends calls from more addresses than its registrar's.
+            if [ "${TRUNK_PROVIDER:-}" = callcentric ]; then
+                printf 'match=204.11.192.0/22\nmatch=199.87.144.0/21\n'
+            fi
             if [ "$TRUNK_REGISTER" = y ]; then
                 cat <<EOF
 
@@ -546,7 +700,11 @@ instructions() {
         info "On the ATA's line settings:"
         info "  Proxy / SIP server:   $LAN_IP:$SIP_PORT"
         info "  User ID / username:   $ATA_USER"
-        info "  Password:             (the one you chose; ./setup.sh status --show-password shows it)"
+        if [ "${ATA_PASS_MADE:-n}" = y ]; then
+            info "  Password:             $ATA_PASS   (made up for you; write it down)"
+        else
+            info "  Password:             (the one you chose; ./setup.sh status --show-password shows it)"
+        fi
         info "  Codec:                G.711 u-law only"
         info "  Silence suppression, echo cancellation, echo suppression: off"
         info "  Jitter buffer:        small and fixed"
@@ -572,6 +730,13 @@ instructions() {
 
 load_settings() {
     if [ -f "$SETTINGS" ]; then set -a; . "$SETTINGS"; set +a; fi
+    # Answers that older versions of this script did not save.
+    if [ -z "${TRUNK_SRTP:-}" ]; then   # SignalWire encrypts the audio
+        case ${TRUNK_HOST:-} in *signalwire*) TRUNK_SRTP=y ;; *) TRUNK_SRTP=n ;; esac
+    fi
+    : "${PUBLIC_IP:=}" "${TRUNK_PROVIDER:=}" "${TRUNK_REGISTER:=y}"
+    : "${X2:=y}" "${PCM_UP:=y}" "${QC:=y}" "${V8BIS:=n}" "${FAX_ID:=SoftFax}"
+    : "${PPP_LOGIN:=n}" "${PPP_USER:=}" "${PPP_PASSWORD:=}"
     if [ -z "${LINE_MODE:-}" ]; then   # settings from before the line modes
         if [ -f "$SETTINGS" ] && [ "${FAX:-n}" != y ]; then LINE_MODE=modem; else LINE_MODE=both; fi
     fi
@@ -585,21 +750,33 @@ cmd_setup() {
     echo
     find_docker
     load_settings
-    questions
-    summary
-    echo
-    local go; ask_yes go "Write the configuration and start?" y
-    [ "$go" = y ] || { info "Nothing changed."; exit 0; }
+    OURS=$("${DOCKER[@]}" ps -q --filter name=^v90modem-asterisk$ 2>/dev/null || true)
 
-    # Ports this stack will use must be free, unless it is our own stack holding them.
-    local ours; ours=$("${DOCKER[@]}" ps -q --filter name=^v90modem-asterisk$ 2>/dev/null || true)
-    if [ -z "$ours" ]; then
-        port_busy udp "$SIP_PORT" && die "UDP port $SIP_PORT is already in use (another SIP server?). Choose another SIP port."
-        if [ "$MODEM" = y ]; then
-            port_busy tcp "$PACER_PORT" && die "TCP port $PACER_PORT is in use. Choose another AudioSocket port."
-            port_busy tcp "$ANSWERER_PORT" && die "TCP port $ANSWERER_PORT is in use. Choose another AudioSocket port."
-        fi
-        [ "$FAX" = y ] && port_busy tcp "$FAX_PORT" && die "TCP port $FAX_PORT is in use. Choose another AudioSocket port."
+    local again=n
+    if [ -f "$SETTINGS" ] && [ -n "${LAN_IP:-}" ] && [ -n "${LAN_NET:-}" ] && [ -n "${SIP_PORT:-}" ] \
+        && [ -n "${RTP_START:-}" ] && [ -n "${PACER_PORT:-}" ] && [ -n "${USE_ATA:-}" ] && [ -n "${USE_TRUNK:-}" ]; then
+        derive_ports
+        bold "You have set this up before"
+        summary
+        echo
+        info "a) keep these settings and rebuild and start (nothing is asked)"
+        info "b) go through the questions (your answers are the defaults: Enter keeps each)"
+        local k; ask_choice k "Answer with a or b" a a b
+        [ "$k" = a ] && again=y
+        echo
+    fi
+    if [ "$again" = n ]; then
+        info "Press Enter to take the answer shown in [brackets]. Ctrl-C quits without"
+        info "changing anything."
+        echo
+        questions
+        summary
+        echo
+        local go; ask_yes go "Write the configuration and start?" y
+        [ "$go" = y ] || { info "Nothing changed."; exit 0; }
+    else
+        local problem; problem=$(ports_problem || true)
+        [ -z "$problem" ] || die "$problem Run ./setup.sh again and choose b to pick other ports."
     fi
 
     write_configs
@@ -610,12 +787,17 @@ cmd_setup() {
     [ "$FAX" = y ] || off+=(faxd)
     if [ ${#off[@]} -gt 0 ]; then COMPOSE_PROFILES=modem,fax compose rm -sf "${off[@]}" >/dev/null 2>&1 || true; fi
     echo; bold "Building (the first build takes several minutes)"
-    compose build
+    compose build || die "The build failed: the messages above say why (often no internet, or a full disk).
+       Your answers are saved: fix that and run ./setup.sh again, then choose a."
     echo; bold "Starting"
-    compose up -d --force-recreate
+    compose up -d --force-recreate || die "The containers would not start (see above, or ./setup.sh logs)."
     wait_ready || warn "Asterisk is slow to start."
     sleep 3
-    check || true
+    if check; then
+        echo; bold "All set: the server is running."
+    else
+        echo; warn "Running, but something above needs a look. ./setup.sh logs shows the details."
+    fi
     instructions
 }
 
@@ -632,7 +814,12 @@ cmd_status() {
         echo; bold "Recent faxes ($DEPLOY/fax)"
         "${DOCKER[@]}" logs --since 24h v90modem-faxd 2>&1 | grep -E 'ended after|closed after' | tail -10 || true
     fi
-    if [ "${1-}" = --show-password ] && [ "${USE_ATA:-n}" = y ]; then echo; info "ATA password: $ATA_PASS"; fi
+    if [ "${1-}" = --show-password ]; then
+        echo
+        if [ "${USE_ATA:-n}" = y ]; then info "ATA password: $ATA_PASS"; fi
+        if [ "${MODEM:-y}" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then info "PPP login:    $PPP_USER / $PPP_PASSWORD"; fi
+        if [ "${USE_ATA:-n}" != y ] && [ "${PPP_LOGIN:-n}" != y ]; then info "(no passwords to show)"; fi
+    fi
 }
 
 main() {
@@ -646,7 +833,7 @@ main() {
             find_docker; need_setup
             local yn; ask_yes yn "Stop and remove the modem server's containers and images (configs stay)?" n
             [ "$yn" = y ] && compose down --rmi local ;;
-        -h|--help|help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+        -h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
         *) die "Unknown command '$1' (try ./setup.sh help)." ;;
     esac
 }

@@ -133,7 +133,20 @@ It asks for everything it needs: this machine's address, whether modems
 call through an ATA or a SIP provider (or both), the ATA's account or the
 provider's details, ports, and which optional modes to turn on (x2, V.92
 PCM upstream, Quick Connect and V.8bis), and whether PPP callers must log in
-with a username and password. It also asks what answers the calls:
+with a username and password. Press Enter to take the suggested answer in
+brackets; a mistyped answer is simply asked again.
+
+- **Providers:** SignalWire and Callcentric are built in (pick one and give
+  your account details); any other SIP provider works with its server,
+  username and password.
+- **Behind a router**, it looks up your public address and suggests it.
+- **Ports** in use by something else are pointed out while you are asked,
+  with a chance to choose others.
+- **Running it again** shows your saved settings and offers to rebuild and
+  start with them as they are, or to go through the questions again with
+  your answers as the defaults.
+
+It also asks what answers the calls:
 
 | Choice | Calls are answered by | Containers |
 |---|---|---|
