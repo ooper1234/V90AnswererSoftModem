@@ -62,6 +62,7 @@ pub const BM_FAILED: c_int = 2; /* terminal; bm_failure says why */
 pub const BM_AGREED_V22: c_int = 3; /* V.8 chose V.22bis: caller takes over */
 pub const BM_AGREED_OTHER: c_int = 4; /* no V.8: caller takes over */
 pub const BM_RETRAINING: c_int = 5; /* back from data mode for a retrain */
+pub const BM_FAX_CALL: c_int = 6; /* a calling fax's CM, left unanswered: hand the call to the fax answerer */
 
 const ENGINE_FS: f64 = 16_000.0;
 
@@ -612,6 +613,20 @@ fn tx_watermark(line: TxLine, rate: u32) -> usize {
 /// two scalings cancel engine-to-engine, so each end still sees the other at
 /// native level while the 16-bit line stays clear of the rails.
 const BOUNDARY_GAIN: f64 = 0.4;
+
+/// V.32bis's line level, on top of what its transmitter makes. Measured on
+/// live calls on 2026-11-28 the server sent V.32bis at -4.8 dBm0 (peaks at
+/// 26819 of 32767, near the codec's clipping), V.92 at -12 to -14 and HST at
+/// -7.3. Modems send about -9 to -10 dBm0, the usual network ceiling:
+/// x0.55 is -5.2 dB, which brings V.32bis to about -10. V32_TX_GAIN overrides.
+fn v32_tx_gain() -> f64 {
+    use std::sync::OnceLock;
+    static GAIN: OnceLock<f64> = OnceLock::new();
+    *GAIN.get_or_init(|| {
+        std::env::var("V32_TX_GAIN").ok().and_then(|v| v.parse::<f64>().ok())
+            .filter(|g| g.is_finite() && *g > 0.0 && *g <= 2.0).unwrap_or(0.55)
+    })
+}
 
 /* ------------------------------------------------------------------ */
 /* Near-end echo cancellation at the boundary.                        */
@@ -3197,6 +3212,11 @@ fn v8_modem(v8role: v8line::Role, answer: bool, want_v34: bool, want_v90: bool) 
         if want_v90 && answer && x2_enabled() {
             v8m = v8m.offering_x2();
         }
+        // V90_FAX_HANDOFF=1: a calling fax's CM (Super G3) gets no JM; the
+        // daemon hands the call to the fax answerer, which answers it with V.34.
+        if answer && std::env::var("V90_FAX_HANDOFF").as_deref() == Ok("1") {
+            v8m = v8m.setting_fax_aside(true);
+        }
         // V92_QC_ANSWER=0 keeps V.92 phase 2 but answers no QC1a/QC2a: the
         // analogue modem then starts in full and chooses its upstream afresh
         // (V.92 9.3), rather than from what it stored on its last call.
@@ -3682,6 +3702,10 @@ fn start_error_control(&mut self) {
                 let sample=prof!("v8", m.step_with_handshake_input(x, input as f64 / 32768.0));
                 let out=sample*if m.pcm_output() {1.0} else {0.3};
                 let status = m.status();
+                if m.fax_called() && self.status != BM_FAX_CALL {
+                    self.status = BM_FAX_CALL;
+                    eprintln!("BinModem: a fax's call menu, left for the fax answerer");
+                }
                 let digital = m.pcm_role() == Some(PcmRole::Digital);
                 let lapm = m.lapm();
                 if matches!(status,v8line::Status::Agreed(_)) && !digital {
@@ -3721,7 +3745,7 @@ fn start_error_control(&mut self) {
                     // end. Same fallback the answers below take.
                     v8line::Status::Agreed(Modulation::V34Duplex) => {
                         self.lapm_declared = lapm;
-                        if self.want_v90 && x2_enabled() {
+                        if self.want_v90 && x2_enabled() && m.x2_offered() {
                             self.start_x2();
                         } else {
                             self.fall_to_v34();
@@ -4423,8 +4447,9 @@ impl Answerer {
                     m.take_bit(bit!=0);
                 }
             }
-            // The session's carriers are at unit scale; send them at V.23's level.
-            return (out*0.3*32768.0).clamp(-32768.0,32767.0) as c_int;
+            // The session's carriers are at unit scale. At 0.3 HST went out at
+            // -7.3 dBm0 on 2026-11-28's live calls; 0.22 is -2.7 dB, about -10.
+            return (out*0.22*32768.0).clamp(-32768.0,32767.0) as c_int;
         }
         if let Stage::V23(m)=&mut self.stage {
             self.samples+=1;
@@ -4505,7 +4530,10 @@ impl Answerer {
         if self.out.is_empty() {
             self.underruns += 1;
         }
-        let y8 = self.out.pop_front().unwrap_or(0.0) * BOUNDARY_GAIN;
+        let mut y8 = self.out.pop_front().unwrap_or(0.0) * BOUNDARY_GAIN;
+        if matches!(self.stage, Stage::V32(_)) {
+            y8 *= v32_tx_gain();
+        }
         self.echo.push(y8);
         if y8.abs() > self.peak {
             self.peak = y8.abs();

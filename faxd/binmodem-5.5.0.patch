@@ -1,0 +1,33 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [workspace]
+ resolver = "3"
+-members = ["crates/at", "crates/datapump", "crates/dsp", "crates/fax", "crates/ec", "crates/gui", "crates/http", "crates/line", "crates/login", "crates/modem", "crates/ppp", "crates/proxy", "crates/sip", "crates/tcp", "crates/telemetry", "crates/telnet", "crates/transfer", "crates/v8", "crates/varc", "crates/terminal", "crates/review"]
++members = ["crates/at", "crates/datapump", "crates/dsp", "crates/fax", "crates/ec", "crates/gui", "crates/http", "crates/line", "crates/login", "crates/modem", "crates/ppp", "crates/proxy", "crates/sip", "crates/tcp", "crates/telemetry", "crates/telnet", "crates/transfer", "crates/v8", "crates/varc", "crates/terminal", "crates/review", "crates/faxd"]
+ 
+ [workspace.package]
+ version    = "5.5.0"
+--- a/crates/fax/src/t30.rs
++++ b/crates/fax/src/t30.rs
+@@ -805,14 +805,16 @@
+ 
+ /// An identification field: twenty characters, and the digits reversed.
+ ///
+-/// 5.3.6.2.4 allows only digits, spaces and a plus, and the field is sent so
+-/// that it fills from the right. A machine given fewer than twenty characters
+-/// pads with spaces, and one given more keeps the last twenty.
++/// 5.3.6.2.4 allows only digits, spaces and a plus, but machines send and
++/// show letters as well (a name such as "SoftFax"), so any printable ASCII
++/// is kept; the field is sent so that it fills from the right. A machine
++/// given fewer than twenty characters pads with spaces, and one given more
++/// keeps the last twenty.
+ pub fn identification_field(text: &str) -> Vec<u8> {
+     let mut fif = vec![b' '; 20];
+     let kept: Vec<u8> = text
+         .bytes()
+-        .filter(|c| c.is_ascii_digit() || *c == b' ' || *c == b'+')
++        .filter(|c| (32..127).contains(c))
+         .collect();
+     for (slot, c) in fif.iter_mut().zip(kept.iter().rev()) {
+         *slot = *c;

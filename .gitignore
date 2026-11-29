@@ -18,3 +18,9 @@ scripts/multilink/client.json
 *.orig
 /deploy/generated/
 /deploy/logs/
+
+# Local BinModem copies used to develop faxd (faxd/ is the source)
+/third_party/BinModem55/
+/third_party/BinModemLatest/
+/deploy/handoff/
+/deploy/fax/

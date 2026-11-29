@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # All-in-one setup for the V.90 modem server: Asterisk (with the patched
-# AudioSocket), the audio pacer and the modem answerer, in Docker.
+# AudioSocket), the audio pacer, the modem answerer and (optionally) a fax
+# answerer on the same number, in Docker.
 #
 #   ./setup.sh             ask everything, write the configs, build and start
-#   ./setup.sh status      what is running, SIP registrations, recent calls
+#   ./setup.sh status      what is running, SIP registrations, recent calls and faxes
 #   ./setup.sh logs        follow the logs (Ctrl-C to stop)
 #   ./setup.sh restart     restart the stack (and apply edited config files)
 #   ./setup.sh stop        stop the stack
@@ -136,7 +137,7 @@ questions() {
     ask RTP_START "First RTP audio port (UDP; 100 are used)" "${RTP_START:-10000}"
     ask PACER_PORT "Internal AudioSocket port" "${PACER_PORT:-9310}"
     for p in "$SIP_PORT" "$RTP_START" "$PACER_PORT"; do valid_port "$p" || die "$p is not a usable port (1024-65535)."; done
-    RTP_END=$((RTP_START + 99)); ANSWERER_PORT=$((PACER_PORT + 1))
+    RTP_END=$((RTP_START + 99)); ANSWERER_PORT=$((PACER_PORT + 1)); FAX_PORT=$((PACER_PORT + 2))
 
     echo; bold "6. Modem modes"
     info "V.90, V.34, V.32bis, V.22bis, V.23, Bell 103, V.21 and HST are always on."
@@ -146,6 +147,16 @@ questions() {
     info "V.8bis is another way for modems to start a call. Callers connect without it;"
     info "turning it on is experimental and has not been tested on live calls."
     ask_yes V8BIS "V.8bis answering (experimental)" "${V8BIS:-n}"
+
+    echo; bold "7. Fax"
+    info "Fax machines can call the same number as modems: a fax's calling tone,"
+    info "or its V.8 call menu, moves the call to the fax answerer. It takes"
+    info "V.34 (Super G3, up to 33600), V.17, V.29 and V.27 ter, and saves each fax as a PDF."
+    ask_yes FAX "Receive faxes on the modem's number?" "${FAX:-y}"
+    if [ "$FAX" = y ]; then
+        ask FAX_ID "Station name the fax sends to callers (up to 20 characters)" "${FAX_ID:-SoftFax}"
+        [[ $FAX_ID =~ ^[A-Za-z0-9\ +._-]{1,20}$ ]] || die "Use up to 20 letters, digits, spaces or + . _ - in the station name."
+    fi
 }
 
 summary() {
@@ -156,6 +167,7 @@ summary() {
     [ "$USE_TRUNK" = y ] && info "SIP provider        $TRUNK_USER @ $TRUNK_HOST (register: $TRUNK_REGISTER)"
     info "Ports               SIP $SIP_PORT/udp, RTP $RTP_START-$RTP_END/udp"
     info "Modes               x2 $X2, V.92 PCM upstream $PCM_UP, Quick Connect $QC, V.8bis $V8BIS"
+    if [ "$FAX" = y ]; then info "Fax                 on, station name \"$FAX_ID\""; else info "Fax                 off"; fi
 }
 
 # --- writing the configs ----------------------------------------------------
@@ -168,12 +180,20 @@ write_configs() {
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
-                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS; do
+                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS FAX FAX_ID; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
 
-    printf 'PACER_PORT=%s\nANSWERER_PORT=%s\n' "$PACER_PORT" "$ANSWERER_PORT" > "$GEN/stack.env"
+    {
+        printf 'PACER_PORT=%s\nANSWERER_PORT=%s\nFAX_PORT=%s\n' "$PACER_PORT" "$ANSWERER_PORT" "$FAX_PORT"
+        if [ "$FAX" = y ]; then
+            # The profile starts the faxd container; FAX_TARGET points the pacer at it.
+            printf 'COMPOSE_PROFILES=fax\nFAX_TARGET=127.0.0.1:%s\nFAX_ID=%s\n' "$FAX_PORT" "$FAX_ID"
+        else
+            printf 'FAX_TARGET=\n'
+        fi
+    } > "$GEN/stack.env"
 
     yes1() { [ "$1" = y ] && echo 1 || echo 0; }
     cat > "$GEN/answerer.env" <<EOF
@@ -193,6 +213,8 @@ V92_QC_DELAY_COMPENSATION=1
 V90_X2=$(yes1 "$X2")
 V92_PCM_UPSTREAM=$(yes1 "$PCM_UP")
 V92_PCM_ECHO=$(yes1 "$PCM_UP")
+# A fax's V.8 call menu is left unanswered and handed to the fax answerer.
+V90_FAX_HANDOFF=$(yes1 "$FAX")
 EOF
 
     cat > "$GEN/rtp.conf" <<EOF
@@ -367,6 +389,12 @@ check() {
         | grep -qi ":$(printf '%04X' "$ANSWERER_PORT") 0A"; then
         info "The modem answerer is listening."
     else warn "The modem answerer is not listening yet (./setup.sh logs)."; ok=0; fi
+    if [ "${FAX:-n}" = y ]; then
+        if "${DOCKER[@]}" exec v90modem-faxd sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
+            | grep -qi ":$(printf '%04X' "$FAX_PORT") 0A"; then
+            info "The fax answerer is listening."
+        else warn "The fax answerer is not listening yet (./setup.sh logs)."; ok=0; fi
+    fi
     if [ "${USE_TRUNK:-n}" = y ] && [ "${TRUNK_REGISTER:-n}" = y ]; then
         local reg=""
         for _ in $(seq 1 10); do
@@ -398,6 +426,10 @@ instructions() {
     fi
     info "Open the same UDP ports in this machine's firewall if it has one."
     info "Dial-up clients: no username or password; set DNS to 10.0.2.3."
+    if [ "${FAX:-n}" = y ]; then
+        info "Faxes sent to the same number are saved in $DEPLOY/fax/ as PDFs"
+        info "(<call id>.pdf, with <call id>.txt saying how the call went)."
+    fi
     info "./setup.sh status shows what is running; ./setup.sh logs follows the calls."
 }
 
@@ -407,7 +439,8 @@ load_settings() { if [ -f "$SETTINGS" ]; then set -a; . "$SETTINGS"; set +a; fi;
 
 cmd_setup() {
     bold "V.90 modem server setup"
-    info "This builds and runs Asterisk, the audio pacer and the modem answerer in Docker."
+    info "This builds and runs Asterisk, the audio pacer, the modem answerer and"
+    info "(if you want faxes) the fax answerer in Docker."
     echo
     find_docker
     load_settings
@@ -423,6 +456,7 @@ cmd_setup() {
         port_busy udp "$SIP_PORT" && die "UDP port $SIP_PORT is already in use (another SIP server?). Choose another SIP port."
         port_busy tcp "$PACER_PORT" && die "TCP port $PACER_PORT is in use. Choose another AudioSocket port."
         port_busy tcp "$ANSWERER_PORT" && die "TCP port $ANSWERER_PORT is in use. Choose another AudioSocket port."
+        [ "$FAX" = y ] && port_busy tcp "$FAX_PORT" && die "TCP port $FAX_PORT is in use. Choose another AudioSocket port."
     fi
 
     write_configs
@@ -445,6 +479,10 @@ cmd_status() {
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "core show channels count" 2>/dev/null | grep -i 'active call' || true
     echo; bold "Recent calls"
     "${DOCKER[@]}" logs --since 24h v90modem-answerer 2>&1 | grep -E 'DATA MODE|call summary' | tail -10 || true
+    if [ "${FAX:-n}" = y ]; then
+        echo; bold "Recent faxes ($DEPLOY/fax)"
+        "${DOCKER[@]}" logs --since 24h v90modem-faxd 2>&1 | grep -E 'ended after|closed after' | tail -10 || true
+    fi
     if [ "${1-}" = --show-password ] && [ "${USE_ATA:-n}" = y ]; then echo; info "ATA password: $ATA_PASS"; fi
 }
 

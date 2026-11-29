@@ -5,3 +5,9 @@ build
 *.db
 *.log
 *.so
+third_party/BinModem55
+third_party/BinModemLatest
+deploy/generated
+deploy/logs
+deploy/fax
+deploy/handoff

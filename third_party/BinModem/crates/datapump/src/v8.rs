@@ -182,6 +182,10 @@ enum State {
     Handover,
     /// V.8 8.2.2: silence before continuing without a CM/JM exchange.
     LegacyHandover,
+    /// A calling fax's CM (call function T.30): this is a data modem, so it
+    /// sends no JM and goes quiet, and the caller goes on repeating its CM
+    /// for whoever takes the call next (the server's fax answerer).
+    FaxCall,
     Done(Status),
 }
 
@@ -245,6 +249,8 @@ pub struct Modem {
     /// Whether this answering modem offers U.S. Robotics x2 to a caller that
     /// offers V.34 and no PCM (see [`Self::offering_x2`]).
     x2: bool,
+    /// See [`Self::setting_fax_aside`].
+    fax_aside: bool,
     /// The sign of the V.21 carrier: an x2 server turns it after each JM.
     sign: f64,
     /// A JM has been queued again, and the carrier turns as the first bit
@@ -298,6 +304,7 @@ impl Modem {
             cj: 0,
             sent_jm: None,
             x2: false,
+            fax_aside: false,
             sign: 1.0,
             turn_due: false,
             quick_connect: None,
@@ -342,6 +349,28 @@ impl Modem {
     pub fn offering_x2(mut self) -> Self {
         self.x2 = true;
         self
+    }
+
+    /// Whether the JM this end sent offered x2: the access octet came back
+    /// with the digital bit set, which happens only for a caller whose CM
+    /// carried one and no PCM (a Courier's `... 0d`). A caller without that
+    /// octet, such as a Conexant set to V.34 or V.32bis (`c1 05 13 94 2a`),
+    /// gets a plain JM: the carrier's turn between JMs kept that modem from
+    /// ever settling on the JM (2026-11-29, calls hung in V.8).
+    /// Leave a calling fax's CM unanswered (no JM) and say so through
+    /// [`Self::fax_called`], for a server that hands fax calls on.
+    pub fn setting_fax_aside(mut self, on: bool) -> Self {
+        self.fax_aside = on;
+        self
+    }
+
+    /// A calling fax's CM was heard and left unanswered for the fax answerer.
+    pub fn fax_called(&self) -> bool {
+        self.state == State::FaxCall
+    }
+
+    pub fn x2_offered(&self) -> bool {
+        self.x2 && self.sent_jm.is_some_and(|jm| jm.pcm.is_none() && jm.access.is_some_and(|a| a.digital))
     }
 
     /// Offer to be half of a V.90 pair (Table 5).
@@ -436,6 +465,7 @@ impl Modem {
             State::SendingJm => "JM",
             State::Handover => "handover",
             State::LegacyHandover => "legacy handover",
+            State::FaxCall => "fax call menu",
             State::Done(_) => "done",
         }
     }
@@ -774,7 +804,14 @@ impl Modem {
             State::Ansam => {
                 // 8.2.2: "upon receiving a minimum of 2 identical CM
                 // sequences, the DCE shall transmit JM".
-                if let Some(cm) = self.settled() {
+                if let Some(cm) = self.settled()
+                    && self.fax_aside
+                    && matches!(cm.function, CallFunction::TransmitFax | CallFunction::ReceiveFax)
+                {
+                    self.far_menu = Some(cm);
+                    self.tx.set_transmitting(false);
+                    self.enter(State::FaxCall);
+                } else if let Some(cm) = self.settled() {
                     self.far_menu = Some(cm);
                     let mut jm = match (self.menu.pcm, self.menu.access) {
                         (Some(pcm), access) => {
@@ -825,7 +862,7 @@ impl Modem {
                 } else if self.outgoing.is_empty() && self.tx.pending_bits() == 0 {
                     // The last bit of a JM has only just begun here: the turn
                     // waits for the next JM's first bit (see `transmit`).
-                    self.turn_due = self.x2 && self.sent_jm.is_some_and(|jm| jm.pcm.is_none());
+                    self.turn_due = self.x2_offered();
                     let jm = self.last_jm();
                     self.send_sequence(jm);
                 }
@@ -850,7 +887,7 @@ impl Modem {
                 }
             }
 
-            State::Done(_) => {}
+            State::FaxCall | State::Done(_) => {}
         }
     }
 
@@ -1228,6 +1265,95 @@ mod tests {
         let (calling, answering) = negotiate(all(), all(), 12.0);
         assert_eq!(calling, Status::Agreed(Modulation::V32bis));
         assert_eq!(answering, Status::Agreed(Modulation::V32bis));
+    }
+
+    /// A Super G3 fax calling the V.90 server: `81 85 d4 10` on the main
+    /// line (2026-11-29), which the server answered with a JM, so the fax
+    /// trained V.34 with a data modem and fell back to G3 at V.17.
+    fn fax_against_server(aside: bool) -> (Modem, Modem, f64, usize) {
+        let modes = Modulations::of(&[Modulation::V34HalfDuplex]);
+        let mut c = Modem::new(Role::Calling, CallFunction::TransmitFax, modes, FS);
+        let mut a = Modem::new(Role::Answering, CallFunction::Data, all(), FS)
+            .offering_lapm()
+            .offering_pcm_on(Pcm { digital: true, ..Pcm::default() }, Access { digital: true, ..Access::default() })
+            .setting_fax_aside(aside);
+        let (mut ci, mut ai) = (0.0, 0.0);
+        let (mut quiet_after, mut cm_late) = (0.0f64, 0usize);
+        for n in 0..(10.0 * FS) as usize {
+            let ct = c.step(ci);
+            let at = a.step(ai);
+            if a.fax_called() {
+                quiet_after = quiet_after.max(at.abs());
+                // Still calling, five seconds after it was set aside.
+                if n as f64 > 8.0 * FS && c.phase() == "CM" {
+                    cm_late += 1;
+                }
+            }
+            ci = at;
+            ai = ct;
+        }
+        (c, a, quiet_after, cm_late)
+    }
+
+    #[test]
+    fn a_fax_call_menu_is_left_unanswered_for_the_fax_answerer() {
+        let (c, a, quiet_after, cm_late) = fax_against_server(true);
+        assert!(a.fax_called(), "the server did not set the fax aside: {}", a.phase());
+        assert!(a.sent_jm.is_none(), "the server sent a JM to a fax");
+        assert_eq!(a.status(), Status::Negotiating);
+        assert_eq!(quiet_after, 0.0, "the server kept sending after setting the fax aside");
+        assert_eq!(c.status(), Status::Negotiating, "the fax stopped calling: {}", c.phase());
+        assert!(cm_late > 0, "the fax was no longer sending CM for the next answerer");
+        assert!(matches!(a.far_menu.map(|m| m.function), Some(CallFunction::TransmitFax)));
+    }
+
+    #[test]
+    fn without_the_setting_a_fax_call_menu_is_answered_as_before() {
+        let (_, a, _, _) = fax_against_server(false);
+        assert!(!a.fax_called());
+        assert!(a.sent_jm.is_some(), "no JM: {}", a.phase());
+    }
+
+    /// An x2 server (digital PCM, LAPM, x2) against a caller offering V.34
+    /// and V.32bis without PCM; `access` gives the caller's CM the PSTN
+    /// access octet a Courier sends. Returns both statuses, whether the server
+    /// offered x2, and whether its carrier ever turned.
+    fn x2_server_against(access: bool) -> (Status, Status, bool, bool) {
+        let modes = Modulations::of(&[Modulation::V34Duplex, Modulation::V32bis]);
+        let mut c = Modem::new(Role::Calling, CallFunction::Data, modes, FS).offering_lapm();
+        if access {
+            c.menu.access = Some(Access::default());
+        }
+        let mut a = Modem::new(Role::Answering, CallFunction::Data, all(), FS)
+            .offering_lapm()
+            .offering_pcm_on(Pcm { digital: true, ..Pcm::default() }, Access { digital: true, ..Access::default() })
+            .offering_x2();
+        let (mut ci, mut ai, mut turned) = (0.0, 0.0, false);
+        for _ in 0..(12.0 * FS) as usize {
+            let ct = c.step(ci);
+            let at = a.step(ai);
+            turned |= a.sign < 0.0;
+            ci = at;
+            ai = ct;
+        }
+        (c.status(), a.status(), a.x2_offered(), turned)
+    }
+
+    #[test]
+    fn a_caller_without_the_access_octet_gets_a_plain_jm_from_an_x2_server() {
+        // A Conexant set to V.34 or V.32bis: `c1 05 13 94 2a`. The x2 turn
+        // between JMs kept it sending CM until it hung up (2026-11-29).
+        let (calling, answering, x2, turned) = x2_server_against(false);
+        assert!(!x2 && !turned, "x2 offered {x2}, carrier turned {turned}");
+        assert_eq!(calling, Status::Agreed(Modulation::V34Duplex));
+        assert_eq!(answering, Status::Agreed(Modulation::V34Duplex));
+    }
+
+    #[test]
+    fn a_caller_with_the_access_octet_and_no_pcm_is_still_offered_x2() {
+        let (_, answering, x2, turned) = x2_server_against(true);
+        assert!(x2 && turned, "x2 offered {x2}, carrier turned {turned}");
+        assert_eq!(answering, Status::Agreed(Modulation::V34Duplex));
     }
 
     #[test]

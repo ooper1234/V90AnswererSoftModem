@@ -86,6 +86,9 @@ typedef struct {
        engine for it when it hands the call back. */
     void *v22_ec;
     int v22_lapm_declared;
+    /* A calling fax's V.8 CM was heard: the call is handed to the fax
+       answerer (the dialplan reads the marker this leaves). */
+    int fax_handoff;
     int v22_round_trip_ms;
     int v22_rx_guard;               /* samples of V.22bis RX squelch after a V.8 handover */
     int v22_ec_seen;                /* last V.42 phase logged, -1 none */

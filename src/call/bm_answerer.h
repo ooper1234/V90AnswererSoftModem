@@ -22,6 +22,7 @@ typedef struct bm_answerer bm_answerer;
 #define BM_AGREED_V22   3   /* V.8 chose V.22bis: caller takes over */
 #define BM_AGREED_OTHER 4   /* no V.8 on the line: caller takes over */
 #define BM_RETRAINING   5   /* back from data mode for a retrain */
+#define BM_FAX_CALL     6   /* a fax's CM, left unanswered: hand the call on */
 
 /* Next bit to transmit (idle line is ones); called only while the pump
    accepts bits. Recovered RX bits go to put_bit from data mode onward. */

@@ -1,5 +1,6 @@
 # The modem server in one stack: Asterisk (with the patched AudioSocket), the
-# audio pacer that gives calls a steady 20 ms clock, and the modem answerer.
+# audio pacer that gives calls a steady 20 ms clock, the modem answerer, and
+# (profile "fax", which setup.sh turns on) the fax answerer on the same number.
 # ./setup.sh writes generated/ and runs this; by hand:
 #   docker compose -f deploy/compose.yaml --env-file deploy/generated/stack.env up -d --build
 # Host networking: SIP and RTP need no port mapping, and AudioSocket stays on
@@ -38,8 +39,14 @@ services:
       PACE_STEADY: "1"
       PACE_GAP_MS: "400"
       PACE_TX_LEAD: "5"
+      # A fax on the modem's number: its calling tone, or the modem handing
+      # over a fax's V.8 call menu, moves the call to faxd. Empty: off.
+      PACE_FAX_TARGET: "${FAX_TARGET:-}"
+      PACE_FAX_MARKER: /handoff/fax
     volumes:
       - ../server-files/audio_pace.py:/opt/v90/audio_pace.py:ro
+      - ../server-files/cng_detect.py:/opt/v90/cng_detect.py:ro
+      - ./handoff:/handoff
     logging:
       options: {max-size: "20m", max-file: "3"}
 
@@ -56,7 +63,25 @@ services:
               "--pppd", "/opt/v90/ppp-slirp.py",
               "--local-ip", "10.0.2.2", "--peer-ip", "10.0.2.15", "--dns1", "10.0.2.3",
               "--log-dir", "/var/log/v90", "--debug"]
+    environment:
+      V90_FAX_HANDOFF_DIR: /handoff
     volumes:
       - ./logs:/var/log/v90
+      - ./handoff:/handoff
+    logging:
+      options: {max-size: "20m", max-file: "3"}
+
+  faxd:
+    profiles: [fax]
+    build:
+      context: ..
+      dockerfile: deploy/faxd/Dockerfile
+    image: v90modem-faxd
+    container_name: v90modem-faxd
+    network_mode: host
+    restart: unless-stopped
+    command: ["--listen", "127.0.0.1:${FAX_PORT:-9312}", "--dir", "/fax", "--id", "${FAX_ID:-SoftFax}"]
+    volumes:
+      - ./fax:/fax
     logging:
       options: {max-size: "20m", max-file: "3"}

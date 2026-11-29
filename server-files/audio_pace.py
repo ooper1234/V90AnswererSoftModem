@@ -42,6 +42,19 @@ slowly so that the queue stays PACE_TX_LEAD frames deep, which keeps it on
 the line's own rate. Silence is still injected into the modem's input when
 nothing has come for PACE_GAP_MS, which should then be long.
 
+With PACE_FAX_TARGET=host:port a fax is passed to the fax answerer there
+(faxd) in the middle of the call, Asterisk none the wiser: its dialplan stays
+the plain modem route, as Asterisk's own fax detection (FAXOPT(faxdetect))
+in it broke the main line's modem calls (2026-11-29). Two things hand over:
+  * a fax machine's calling tone (CNG) in the caller's audio, in the call's
+    first PACE_FAX_CNG_S seconds (cng_detect.py);
+  * the modem closing the call after it has left PACE_FAX_MARKER, as it does
+    for a fax's V.8 call menu (V90_FAX_HANDOFF=1, Super G3 at V.34).
+From then on Asterisk's frames go to faxd as they come and faxd's to
+Asterisk; the modem leg and this relay's clock are done with. faxd is told
+the call's Asterisk UNIQUEID (in the UUID it is sent) from the recording
+MixMonitor is writing, so its results sit beside the call's own files.
+
 AudioSocket framing: kind (1 byte), length (2 bytes BE), payload.
 Kinds: 0x00 hangup, 0x01 UUID, 0x10 audio (signed linear 8 kHz), 0xff error.
 """
@@ -52,6 +65,11 @@ import struct
 import sys
 import threading
 import time
+import uuid
+
+if os.environ.get('PACE_FAX_TARGET'):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from cng_detect import CngDetector
 
 LISTEN = ('127.0.0.1', int(os.environ.get('PACE_LISTEN_PORT', '9104')))
 TARGET = ('127.0.0.1', int(os.environ.get('PACE_TARGET_PORT', '9105')))
@@ -67,6 +85,15 @@ STEER_GAIN = 1e-3            # clock correction per frame of queue error (PACE_S
 SETTLE_TICKS = 250           # ticks after the lead (5 s) whose mean depth is the steering mark
 BURST_MS = 8.0               # frames closer than this after a gap are late copies
 DEBT_MAX = 250               # most silence (5 s) late frames may be dropped against (PACE_STEADY)
+START_S = 2.0                # the call's first seconds, fed to the modem on the call's own clock (PACE_STEADY)
+CATCHUP_S = 2.0              # how long after a gap its late frames are looked for (PACE_STEADY)
+START_SLACK = 1              # frames the line may be ahead of that clock in them, for jitter (2 left a lasting 2 over the lead)
+_fax = os.environ.get('PACE_FAX_TARGET', '')
+FAX_TARGET = (_fax.rsplit(':', 1)[0], int(_fax.rsplit(':', 1)[1])) if _fax else None
+FAX_CNG_S = float(os.environ.get('PACE_FAX_CNG_S', '30'))
+FAX_MARKER = os.environ.get('PACE_FAX_MARKER', '/monitor/handoff/fax')
+FAX_MARKER_S = 5.0           # a marker older than this is some other call's
+MONITOR = os.environ.get('PACE_MONITOR', '/monitor')
 KIND_HANGUP, KIND_UUID, KIND_AUDIO = 0x00, 0x01, 0x10
 SILENCE = struct.pack('!BH', KIND_AUDIO, FRAME_BYTES) + bytes(FRAME_BYTES)
 
@@ -112,6 +139,19 @@ class Call:
         self.mark = None                      # the queue depth steered to, once settled
         self.modem_at = None                  # when the modem's last audio frame was queued
         self.dry = 0                          # silence released for an empty queue since the line last sent (PACE_STEADY)
+        self.fed = 0                          # audio frames handed to the modem, real or silence
+        self.clock_at = None                  # when the call was connected (its UUID): its frame clock's zero
+        self.start_dropped = 0                # frames from its first seconds that time had already covered
+        self.anchor_t = None                  # the last real frame handed to the modem (PACE_STEADY) ...
+        self.anchor_fed = 0                   # ... and the modem's frame count just after it
+        self.catchup_until = 0.0              # late frames after a gap are judged by the clock until then
+        self.fax = None                       # faxd's socket once the call is handed to it
+        self.fax_why = None
+        self.modem_hangup = None              # the modem's hangup frame, held until the hand-over is decided
+        self.fax_lock = threading.RLock()     # one hand-over decision at a time
+        self.cng = CngDetector() if FAX_TARGET else None
+        self.uuid = b''                       # the UUID frame's payload from Asterisk
+        self.wall_at = None                   # wall time of that frame
 
     def to_ast(self, data):
         with self.ast_lock:
@@ -136,8 +176,19 @@ class Call:
         self.to_ast(frame)
 
     def to_modem(self, data):
-        with self.lock:
-            self.modem.sendall(data)
+        if self.fax is not None:
+            return
+        try:
+            with self.lock:
+                self.modem.sendall(data)
+                if data[0] == KIND_AUDIO:
+                    self.fed += 1
+        except OSError:
+            if FAX_TARGET is None:
+                raise
+            # The modem has closed: a fax it handed over, or the call's end.
+            self.modem_gone()
+            return
         if data[0] == KIND_AUDIO:
             self.release()
 
@@ -153,6 +204,23 @@ class Call:
                 payload = read_exact(self.ast, ln) if ln else b''
                 if payload is None:
                     break
+                if FAX_TARGET is not None:
+                    if kind == KIND_UUID and not self.uuid:
+                        self.uuid, self.wall_at = payload, time.time()
+                    if (self.fax is None and kind == KIND_AUDIO and self.clock_at is not None
+                            and time.monotonic() - self.clock_at < FAX_CNG_S
+                            and self.cng.feed(payload)):
+                        self.go_fax('a fax calling tone (CNG)')
+                    if self.fax is not None:
+                        try:
+                            self.fax.sendall(hdr + payload)
+                        except OSError:
+                            break
+                        if kind == KIND_HANGUP:
+                            break
+                        continue
+                    if self.done.is_set():
+                        break
                 # One frame's accounting at a time: the pacer thread injects too.
                 with self.gap_lock:
                     now = time.monotonic()
@@ -197,6 +265,29 @@ class Call:
                             self.made_up += 1
                             self.debt = min(self.debt + 1, 50)
                         self.expect += missing * FRAME_MS / 1000.0
+                    if (kind == KIND_AUDIO and STEADY and self.clock_at is not None
+                            and now - self.clock_at < START_S
+                            and self.fed >= int((now - self.clock_at) / (FRAME_MS / 1000.0)) + START_SLACK):
+                        # The call's first seconds: the modem has had a frame
+                        # for every 20 ms since the call was connected, so
+                        # this one is time already covered, by audio Asterisk
+                        # held while the call was set up and now hands over
+                        # at once, or by the silence that stood in for a late
+                        # start. The modem answers every frame it is given,
+                        # and on our clock its extra answers are delay: the
+                        # queue was 25-155 frames deep a second in, the mark
+                        # settled there, and the line had 0.5-3 s more delay
+                        # for the whole call (2026-11-28/29, calls 18, 48, 49,
+                        # 53). Nothing the caller sends then matters yet (it
+                        # is waiting for our answer tone), so drop it. The
+                        # line is alive: no gap silence for it.
+                        self.start_dropped += 1
+                        self.last_in = self.last_real = now
+                        self.gap_injected = 0
+                        self.debt = 0
+                        self.dry = 0
+                        prev = now
+                        continue
                     if kind == KIND_AUDIO and STEADY:
                         # Silence stood in for every slot of a gap (pacer()),
                         # so frames that come after it in one burst are the
@@ -206,12 +297,33 @@ class Call:
                         # PCM upstream never decoded a frame again). A frame
                         # on the line's cadence ends the burst: the rest of
                         # the gap was lost, and the silence was right.
-                        if self.debt and not self.gap_injected and (now - prev) * 1000 < BURST_MS:
-                            self.debt -= 1
-                            self.dropped += 1
-                            prev = now
-                            continue
-                        if not self.gap_injected:
+                        #
+                        # Late is judged against the clock, from the last
+                        # real frame before the gap, for CATCHUP_S after it:
+                        # while the modem has had a frame for every 20 ms
+                        # since then, real or silence, this one is time
+                        # already covered. Their spacing alone missed
+                        # Asterisk catching up 10 ms apart (2026-11-29 QC call
+                        # 8: 780 ms gap, 38 frames of silence, 36 late frames
+                        # let through, 0.7 s more delay to the end of the
+                        # call). Outside that window nothing is judged, so
+                        # Asterisk's usual pairs (38 and 2 ms apart) pass.
+                        if self.debt and self.anchor_t is not None:
+                            if self.gap_injected:
+                                self.catchup_until = now + CATCHUP_S
+                            if now <= self.catchup_until:
+                                covered = self.anchor_fed + round((now - self.anchor_t) / (FRAME_MS / 1000.0))
+                                if self.fed >= covered:
+                                    self.debt -= 1
+                                    self.dropped += 1
+                                    prev = now
+                                    # The line is alive: no more silence for the gap.
+                                    self.last_in = now
+                                    self.gap_injected = 0
+                                    continue
+                            else:
+                                self.debt = 0
+                        elif not self.gap_injected:
                             self.debt = 0
                         self.dry = 0
                         prev = now
@@ -241,9 +353,14 @@ class Call:
                             self.expect += FRAME_MS / 1000.0 + 0.05 * (now - self.expect)
                         self.forwarded += 1
                     self.to_modem(hdr + payload)
+                    if kind == KIND_AUDIO and STEADY and not (self.debt and now <= self.catchup_until):
+                        # (Held through a catch-up: its frames are counted
+                        # from the last one before the gap.)
+                        self.anchor_t, self.anchor_fed = now, self.fed
                 if kind == KIND_UUID:
                     self.started = True
                     self.last_in = now
+                    self.clock_at = now
                 if kind == KIND_HANGUP:
                     break
         except OSError:
@@ -299,6 +416,11 @@ class Call:
                 payload = read_exact(self.modem, ln) if ln else b''
                 if payload is None:
                     break
+                if kind == KIND_HANGUP and FAX_TARGET is not None:
+                    # It may be a fax left for faxd: Asterisk is told only
+                    # if the call is really over (modem_gone).
+                    self.modem_hangup = hdr + payload
+                    break
                 if kind != KIND_AUDIO:
                     self.to_ast(hdr + payload)
                     continue
@@ -314,6 +436,118 @@ class Call:
                     else:
                         self.txq.append(hdr + payload)
                         self.modem_at = t
+        except OSError:
+            pass
+        if FAX_TARGET is not None:
+            self.modem_gone()
+        else:
+            self.done.set()
+
+    def modem_gone(self):
+        """The modem closed: the call ends, unless it left a fax for faxd.
+        Both readers come here when it closes; the first decides."""
+        with self.fax_lock:
+            self._modem_gone()
+
+    def _modem_gone(self):
+        if self.fax is not None or self.done.is_set():
+            return
+        try:
+            age = time.time() - os.stat(FAX_MARKER).st_mtime
+        except OSError:
+            age = None
+        if age is not None and age <= FAX_MARKER_S:
+            try:
+                os.unlink(FAX_MARKER)
+            except OSError:
+                pass
+            if self.go_fax("a fax's V.8 call menu, left by the modem"):
+                return
+        if self.modem_hangup is not None:
+            try:
+                self.to_ast(self.modem_hangup)
+            except OSError:
+                pass
+        self.done.set()
+
+    def unique_id(self):
+        """The call's Asterisk UNIQUEID: the name of the recording MixMonitor
+        started for it just before connecting us (epoch.seq), still being
+        written. None if there is no telling."""
+        if self.wall_at is None:
+            return None
+        now, best = time.time(), None
+        try:
+            with os.scandir(MONITOR) as it:
+                for e in it:
+                    if not e.name.endswith('-caller.sln'):
+                        continue
+                    uid = e.name[:-len('-caller.sln')]
+                    a, _, b = uid.partition('.')
+                    if not (a.isdigit() and b.isdigit()):
+                        continue
+                    if not (self.wall_at - 20 <= int(a) <= self.wall_at + 1):
+                        continue
+                    try:
+                        if now - e.stat().st_mtime > 3:
+                            continue
+                    except OSError:
+                        continue
+                    if best is None or (int(a), int(b)) > best[0]:
+                        best = ((int(a), int(b)), uid)
+        except OSError:
+            return None
+        return best[1] if best else None
+
+    def go_fax(self, why):
+        """Hand the rest of the call to faxd. True once it has it."""
+        with self.fax_lock:
+            if self.fax is not None:
+                return True
+            if self.done.is_set():
+                return False
+            try:
+                fax = socket.create_connection(FAX_TARGET, timeout=2)
+                fax.settimeout(None)
+                fax.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError as e:
+                log(f'{self.tag} fax: {why}, but faxd is unreachable: {e}')
+                return False
+            uid = self.unique_id()
+            if not uid:
+                # No recording to name it by (a stack without MixMonitor):
+                # an id of its own, epoch.microseconds, so faxes do not
+                # overwrite one another under the line's fixed UUID.
+                now = time.time()
+                uid = f'{int(now)}.{int(now * 1e6) % 1000000}'
+            a, _, b = uid.partition('.')
+            payload = uuid.UUID(f'{a[:8]}-{a[8:10]}00-0000-0000-{int(b):012d}').bytes
+            try:
+                fax.sendall(struct.pack('!BH', KIND_UUID, len(payload)) + payload)
+            except OSError as e:
+                log(f'{self.tag} fax: {why}, but faxd closed at once: {e}')
+                fax.close()
+                return False
+            with self.lock:
+                self.fax, self.fax_why = fax, why
+                self.txq.clear()
+            log(f'{self.tag} fax: {why}, {time.monotonic() - self.clock_at:.2f} s in; '
+                f'handed to faxd as {uid}')
+        try:
+            self.modem.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        threading.Thread(target=self.fax_reader, daemon=True).start()
+        return True
+
+    def fax_reader(self):
+        """faxd -> Asterisk, as it comes (faxd keeps its own time)."""
+        try:
+            while True:
+                data = self.fax.recv(65536)
+                if not data:
+                    break
+                self.to_ast(data)
         except OSError:
             pass
         self.done.set()
@@ -342,6 +576,8 @@ class Call:
             # (STEADY, a little late: send now and keep the schedule, so the
             # frame times on the line stay on one 20 ms grid.)
             if not self.started or self.last_in is None:
+                continue
+            if self.fax is not None:
                 continue
             if STEADY:
                 try:
@@ -449,7 +685,7 @@ class Call:
         for t in threads:
             t.start()
         self.done.wait()
-        for s in (self.ast, self.modem):
+        for s in (self.ast, self.modem) + ((self.fax,) if self.fax is not None else ()):
             try:
                 s.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -459,8 +695,10 @@ class Call:
             f'dropped_late={self.dropped}'
             + (f' made_up={self.made_up}' if EXACT else '') + f' odd={self.odd}'
             + (' steady' if STEADY else '')
+            + (f' start_dropped={self.start_dropped}' if STEADY else '')
             + (f' tx_lead={TX_LEAD} tx_low={self.tx_low} tx_late={self.tx_late} tx_dropped={self.tx_dropped}'
                if TX_LEAD else '')
+            + (f' fax=({self.fax_why})' if self.fax is not None else '')
             + (f' mark={self.mark} steer_mean={self.steer_sum / self.steer_n * 1e6:+.1f}ppm'
                f' steer_end={self.steer * 1e6:+.1f}ppm' if STEADY and self.steer_n else ''))
 

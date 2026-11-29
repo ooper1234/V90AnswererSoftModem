@@ -721,6 +721,31 @@ static void bm_poll(sm_call_t *c, int n)
     }
     /*endif*/
 
+    if (st == BM_FAX_CALL && !c->fax_handoff)
+    {
+        /* A Super G3 fax's call menu. No JM went back, so the fax goes on
+           repeating its CM; the marker tells the dialplan to give the call
+           to the fax answerer, which answers that CM with V.34. */
+        const char *dir = getenv("V90_FAX_HANDOFF_DIR");
+        char path[512];
+        FILE *f;
+        snprintf(path, sizeof(path), "%s/fax", dir && dir[0] ? dir : "/handoff");
+        f = fopen(path, "w");
+        if (f)
+        {
+            fprintf(f, "%ld\n", (long) time(NULL));
+            fclose(f);
+        }
+        /*endif*/
+        sm_log_message(&c->log, SM_LOG_FLOW,
+                       "call ended: a fax's V.8 call menu, handed to the fax answerer (%s%s)",
+                       path, f ? "" : ": marker NOT written");
+        c->fax_handoff = 1;
+        c->phase = SM_CALL_HANGUP;
+        return;
+    }
+    /*endif*/
+
     if (st == BM_FAILED)
     {
         sm_log_message(&c->log, SM_LOG_ERROR, "binmodem failed: %s",

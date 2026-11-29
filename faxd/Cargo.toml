@@ -1,0 +1,15 @@
+[package]
+name    = "faxd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The V.90 server's fax answerer: Asterisk hands it a call over AudioSocket
+# once it hears a fax's calling tone, and BinModem's answering fax takes it,
+# V.34 half-duplex (Super G3) when the caller offers it, V.17/V.29/V.27 ter
+# otherwise. Pages come out as a TIFF beside a small results file.
+
+[dependencies]
+modem = { path = "../modem" }
+fax   = { path = "../fax" }
+dsp   = { path = "../dsp" }

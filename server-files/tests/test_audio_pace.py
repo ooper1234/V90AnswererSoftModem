@@ -14,7 +14,8 @@ def load(**env):
     return m
 
 
-def run_call(m, seconds, frame_s, stall_every=0, stall_s=0.0, gap_at=None, gap_s=0.0, gap_burst=False, counts=None):
+def run_call(m, seconds, frame_s, stall_every=0, stall_s=0.0, gap_at=None, gap_s=0.0, gap_burst=False, counts=None,
+             start_wait=0.0, start_burst=0, start_spacing=0.0, burst_spacing=0.0):
     """A fake Asterisk sending a frame every frame_s and a fake modem that
     answers each frame with one at once; returns the Call when done."""
     ast_far, ast_near = socket.socketpair()
@@ -49,6 +50,13 @@ def run_call(m, seconds, frame_s, stall_every=0, stall_s=0.0, gap_at=None, gap_s
     threading.Thread(target=modem, daemon=True).start()
     threading.Thread(target=drain, daemon=True).start()
     ast_far.sendall(struct.pack('!BH', m.KIND_UUID, 16) + bytes(16))
+    if start_wait:
+        time.sleep(start_wait)            # Asterisk slow to start the call's audio
+    if start_burst and start_spacing:
+        for _ in range(start_burst):           # caught up faster than the line, not in one go
+            ast_far.sendall(frame); time.sleep(start_spacing)
+    elif start_burst:
+        ast_far.sendall(frame * start_burst)   # audio it held while the call was set up
     t = time.monotonic(); n = 0
     while n * frame_s < seconds:
         n += 1
@@ -58,7 +66,14 @@ def run_call(m, seconds, frame_s, stall_every=0, stall_s=0.0, gap_at=None, gap_s
             owed = locals().get('owed', 0) + 1
             continue                      # the line is on hold: nothing from Asterisk
         if gap_burst and locals().get('owed'):
-            ast_far.sendall(frame * owed)  # held back, now all at once
+            if burst_spacing:
+                # Caught up faster than the line, not in one go; the
+                # line's own frames that came due meanwhile follow at once
+                # (the loop is behind its schedule), as Asterisk's backlog.
+                for _ in range(owed):
+                    ast_far.sendall(frame); time.sleep(burst_spacing)
+            else:
+                ast_far.sendall(frame * owed)  # held back, now all at once
             owed = 0
         ast_far.sendall(frame)
     steer = call.steer
@@ -150,3 +165,42 @@ def test_audio_lost_in_a_long_gap_leaves_the_modem_on_the_lines_time():
         f"modem had {counts['modem_in']} frames for {counts['slots']} slots of line"
     late, dropped = counts['tx']
     assert abs(late - dropped) <= 1, f'tx_late {late} tx_dropped {dropped}'
+
+
+def test_a_backlog_at_the_start_does_not_become_the_calls_delay():
+    # 2026-11-28/29 (BinModem through Callcentric): Asterisk handed over the
+    # audio it had held while the call was set up all at once, the modem
+    # answered every frame, and the queue was 25 frames (call 49) to 155
+    # (call 48) deep a second in. The mark settled there, so the line had
+    # 0.5-3 s more delay for the whole call.
+    m = load(PACE_TX_LEAD=5, PACE_STEADY=1, PACE_EXACT=1, PACE_GAP_MS=400)
+    call, _ = run_call(m, 9, m.FRAME_MS / 1000, start_burst=40)
+    assert call.start_dropped >= 35, f'only {call.start_dropped} of the 40 held frames dropped'
+    assert call.mark is not None and call.mark <= m.TX_LEAD + 1.5, f'mark {call.mark}: the backlog stayed as delay'
+
+
+def test_a_late_start_then_its_backlog_does_not_become_the_calls_delay():
+    # 2026-11-29 call 18: 0.8 s with nothing from Asterisk after the call
+    # was connected, silence put in for it, then the held frames: the queue
+    # 52 frames deep and the mark 55.9.
+    m = load(PACE_TX_LEAD=5, PACE_STEADY=1, PACE_EXACT=1, PACE_GAP_MS=400)
+    counts = {}
+    call, _ = run_call(m, 9, m.FRAME_MS / 1000, start_wait=0.8, start_burst=40, start_spacing=0.010, counts=counts)
+    assert call.mark is not None and call.mark <= m.TX_LEAD + 1.5, f'mark {call.mark}: the late start stayed as delay'
+    # The modem still has one frame for every 20 ms since the call began.
+    want = counts['slots'] + 40 + 20   # the wait and the burst's own 0.4 s
+    assert abs(counts['modem_in'] - want) <= 3, f"modem had {counts['modem_in']} frames for {want} slots"
+
+
+def test_late_audio_after_a_gap_mid_call_spaced_out_does_not_become_delay():
+    # 2026-11-29 call 8 on the QC line: two clean minutes, then 780 ms with
+    # nothing from Asterisk, 38 frames of silence put in, and the late frames
+    # after it 10 ms or so apart, not in the 8 ms burst the old check knew.
+    # 36 extra frames reached the modem: 0.7 s more delay to the call's end.
+    m = load(PACE_TX_LEAD=5, PACE_STEADY=1, PACE_EXACT=1, PACE_GAP_MS=400)
+    counts = {}
+    call, _ = run_call(m, 10, m.FRAME_MS / 1000, gap_at=6, gap_s=0.8, gap_burst=True,
+                       burst_spacing=0.010, counts=counts)
+    assert call.injected > 20, 'the gap should have been filled with silence'
+    assert abs(counts['modem_in'] - counts['slots']) <= 2, \
+        f"modem had {counts['modem_in']} frames for {counts['slots']} slots of line"

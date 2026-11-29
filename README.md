@@ -4,7 +4,8 @@ A Linux software modem server. Dial-up modems call it over a G.711 phone
 line (an ATA or a SIP trunk) into Asterisk, and it answers like an ISP's
 modem bank. It supports V.90 and V.92 56k, the older standards down to 300
 bit/s, V.42 error correction with V.42bis/V.44 compression, and gives each
-caller a PPP internet connection.
+caller a PPP internet connection. Fax machines can call the same number:
+faxes arrive at up to 33 600 bit/s (V.34 Super G3) and are saved as PDFs.
 
 Test Number: +1-616-988-2103
 
@@ -53,6 +54,58 @@ does. HST 16 800 and 4 800 are not implemented.
 
 **Not supported:** K56flex (never published), V.32terbo, V.FC.
 
+## Fax on the same number
+
+Modems and fax machines can share one number. Every call is answered as a
+modem call. When the call turns out to be a fax, the audio pacer moves it,
+mid-call, to the fax answerer (`faxd`). Two things move it:
+
+- **A fax's calling tone (CNG):** 1100 Hz for half a second, heard in the
+  call's first 30 seconds. Ordinary (Group 3) fax machines send it.
+- **A fax's V.8 call menu:** a Super G3 machine offers V.34 fax in V.8. With
+  `V90_FAX_HANDOFF=1`, the modem answerer leaves that menu unanswered and
+  hands the call over.
+
+Asterisk takes no part in this: its dialplan stays the plain modem route.
+Asterisk's own fax detection (`FAXOPT(faxdetect)`) is not used; it broke
+modem calls on the same line. The tone detector was checked against 2 190
+recorded modem calls, and it never fired on one.
+
+| Fax mode | Speed (bit/s) | Status |
+|---|---|---|
+| V.34 half-duplex (Super G3) | up to 33 600 | Live-tested over a SIP provider |
+| V.17 | up to 14 400 | Live-tested |
+| V.29, V.27 ter | 9 600, 4 800 | Simulation-tested |
+
+`faxd` uses the fax engine of [BinModem](https://github.com/CasualArclamp/BinModem)
+5.5.0 (T.30 with ECM). Its source is in [faxd/](faxd/). The Docker build
+fetches BinModem at its `v5.5.0` tag, checks the commit, and applies
+`faxd/binmodem-5.5.0.patch`. That patch adds `faxd` to the workspace and lets
+the station name contain letters.
+
+Each fax goes in one folder, named by its call id:
+
+| File | Holds |
+|---|---|
+| `<id>.txt` | `status` (SUCCESS, NOPAGES, FAILED or HUNGUP; RECEIVING while the call lasts), pages, `modulation` and `rate` (V.34 adds symbol rate, SNR and retrains), resolution, and the sender's `station` |
+| `<id>.tif` | The pages, as one multi-page TIFF |
+| `<id>.pdf` | The same pages as a PDF, made once the call ends |
+
+The folder is `deploy/fax/` with setup.sh.
+
+Run by hand:
+
+```sh
+faxd --listen 127.0.0.1:9312 --dir /var/spool/fax --id SoftFax
+```
+
+- `--id` is the station name callers see (up to 20 characters).
+- `--no-v34` offers only V.17 and slower.
+- Point the pacer at it with `PACE_FAX_TARGET=127.0.0.1:9312`.
+- The pacer and the answerer must share the handoff folder. That is
+  `PACE_FAX_MARKER` (default `/monitor/handoff/fax`) for the pacer, and
+  `V90_FAX_HANDOFF_DIR` for the answerer.
+
 ## What you need
 
 - A Linux machine (or Docker).
@@ -76,18 +129,20 @@ cd V90AnswererSoftModem
 
 It asks for everything it needs: this machine's address, whether modems
 call through an ATA or a SIP provider (or both), the ATA's account or the
-provider's details, ports, and which optional modes to turn on (x2,
-V.92 PCM upstream, Quick Connect and V.8bis). Then it
-writes the configuration, builds and starts three containers (Asterisk with
-the patched AudioSocket, the audio pacer and the modem answerer), checks
-them, and prints the settings to type into your ATA.
+provider's details, ports, which optional modes to turn on (x2, V.92 PCM
+upstream, Quick Connect and V.8bis), and whether to take faxes on the same
+number (and the station name the fax sends, `SoftFax` by default). Then it
+writes the configuration, builds and starts the containers (Asterisk with
+the patched AudioSocket, the audio pacer, the modem answerer, and the fax
+answerer if faxes are on), checks them, and prints the settings to type
+into your ATA.
 
 Afterwards:
 
 | Command | Does |
 |---|---|
 | `./setup.sh` | Change settings (your previous answers are the defaults) |
-| `./setup.sh status` | What is running, registrations, recent calls |
+| `./setup.sh status` | What is running, registrations, recent calls and faxes |
 | `./setup.sh status --show-password` | The same, plus the ATA's password |
 | `./setup.sh logs` | Follow the logs |
 | `./setup.sh restart` / `stop` | Restart or stop it |
@@ -161,7 +216,7 @@ It keeps these files in `deploy/generated/`:
 | `pjsip.conf` | Asterisk's SIP accounts: the ATA and the SIP provider |
 | `extensions.conf` | Which numbers reach the modem |
 | `rtp.conf` | The RTP audio port range |
-| `stack.env` | The internal AudioSocket ports |
+| `stack.env` | The internal AudioSocket ports, and the fax answerer's settings |
 
 To change a modem option that setup.sh does not ask about, edit
 `deploy/generated/answerer.env` and run `./setup.sh restart`. Running
@@ -187,6 +242,8 @@ option on and `0` off.
 | `B103_V42` | off | V.42 on Bell 103 |
 | `V22_V42` | on | `0` turns V.42 off on V.22bis |
 | `ECHO_TAPS` | `256` | Length of the echo canceller |
+| `V90_FAX_HANDOFF` | asked (fax) | Leave a fax's V.8 call menu for the fax answerer (see [Fax](#fax-on-the-same-number)) |
+| `V90_FAX_HANDOFF_DIR` | `/handoff` | Where that hand-over is marked for the pacer |
 
 ### Command-line options
 
@@ -213,7 +270,8 @@ in `deploy/compose.yaml`. The main ones:
 With setup.sh, calls pass through `server-files/audio_pace.py`, which
 evens out late and lost packets. Its settings are in `deploy/compose.yaml`
 (`PACE_TX_LEAD` is how many 20 ms frames it keeps ready; `5` suits most
-lines). After editing that file, run `./setup.sh restart`.
+lines). `PACE_FAX_TARGET` is the fax answerer's address; empty turns fax
+off. After editing that file, run `./setup.sh restart`.
 
 ## Asterisk setup
 
@@ -282,6 +340,8 @@ Run the tests:
 ```sh
 cargo test --release --manifest-path third_party/BinModem/Cargo.toml -p binmodemffi -p datapump -p ec
 cmake --build build --target legacy_detect_test && ./build/legacy_detect_test
+python3 -m pytest server-files/tests     # the audio pacer
+docker build -f deploy/faxd/Dockerfile .  # builds faxd and runs its V.34 and G3 loopback tests
 ```
 
 For a byte-for-byte echo endpoint instead of PPP, run a second daemon on
@@ -297,7 +357,8 @@ V.34, V.42, V.90/V.92.
 ## License and credits
 
 GNU GPL v3; see `LICENSE`. The vendored BinModem is GPL-3.0-or-later; its
-license and notices are in `third_party/BinModem/`. BinModem upstream:
+license and notices are in `third_party/BinModem/`. The fax answerer is
+built on BinModem 5.5.0, which is also GPL-3.0-or-later. BinModem upstream:
 https://github.com/CasualArclamp/BinModem
 
 The optional SLiRP backend has its own license. This product includes
