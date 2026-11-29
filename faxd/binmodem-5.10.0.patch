@@ -1,3 +1,23 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 34f9733..b8afb1d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -909,6 +909,15 @@ dependencies = [
+  "line",
+ ]
+ 
++[[package]]
++name = "faxd"
++version = "5.10.0"
++dependencies = [
++ "dsp",
++ "fax 5.10.0",
++ "modem",
++]
++
+ [[package]]
+ name = "fdeflate"
+ version = "0.3.7"
 diff --git a/Cargo.toml b/Cargo.toml
 index a9e5fe8..fef6d0c 100644
 --- a/Cargo.toml
@@ -10,6 +30,189 @@ index a9e5fe8..fef6d0c 100644
  
  [workspace.package]
  version    = "5.10.0"
+diff --git a/crates/datapump/src/v34/halfduplex.rs b/crates/datapump/src/v34/halfduplex.rs
+index 3b95d64..bbdf6e4 100644
+--- a/crates/datapump/src/v34/halfduplex.rs
++++ b/crates/datapump/src/v34/halfduplex.rs
+@@ -706,6 +706,26 @@ impl Modem {
+         self.recipient.as_ref().is_some_and(primary::Recipient::carrier)
+     }
+ 
++    /// At the recipient: whether a short fall in the page's carrier may be
++    /// taken for a dropout (see [`primary::Recipient::bridge_dropouts`]).
++    pub fn bridge_page_dropouts(&mut self, on: bool) {
++        if let Some(r) = self.recipient.as_mut() {
++            r.bridge_dropouts(on);
++        }
++    }
++
++    /// At the recipient: a frame of the page has arrived.
++    pub fn page_alive(&mut self) {
++        if let Some(r) = self.recipient.as_mut() {
++            r.page_alive();
++        }
++    }
++
++    /// Dropouts in the page carrier bridged so far.
++    pub fn page_dropouts(&self) -> u32 {
++        self.recipient.as_ref().map_or(0, primary::Recipient::dropouts)
++    }
++
+     /// Leave the control channel for the page: circuit 105 dropping. The
+     /// source sends 4T of scrambled ones and then the burst (12.6.3.1,
+     /// 12.5.1); the recipient the 4T and then silence, listening (12.6.3.2,
+diff --git a/crates/datapump/src/v34/primary.rs b/crates/datapump/src/v34/primary.rs
+index 0adb2ce..2483f88 100644
+--- a/crates/datapump/src/v34/primary.rs
++++ b/crates/datapump/src/v34/primary.rs
+@@ -74,6 +74,18 @@ const OFF_SECONDS: f64 = 0.020;
+ /// inside 6.6.2's 20 to 25 ms; a tenth of a second follows a line whose gain
+ /// drifts and not a dip.
+ const LEVEL_SECONDS: f64 = 0.001;
++
++/// A carrier that falls away for no longer than this while the page's owner
++/// still expects more of it (see [`Recipient::bridge_dropouts`]) is a
++/// dropout -- packets lost on a VoIP call, put back as silence -- and not the
++/// end of the page. Live drops seen were 40 to 100 ms; a source's own end
++/// is followed by its control channel within 70 ms, and is told apart by
++/// what follows (`ALIVE_SECONDS`).
++const DROPOUT_SECONDS: f64 = 0.400;
++/// After a dropout has been bridged, the page has to show it is still there
++/// -- [`Recipient::page_alive`] -- within this long, or the carrier that came
++/// back was the source's control channel and the page did end.
++const ALIVE_SECONDS: f64 = 1.5;
+ const REFERENCE_SECONDS: f64 = 0.1;
+ 
+ /// What INFOh chose for the primary channel (Table 22): the band the source
+@@ -605,6 +617,13 @@ pub struct Recipient {
+     /// Symbols in a row the decoder's cost has said it is lost.
+     strayed: usize,
+     detector: Detector,
++    /// Dropouts may be bridged (the owner still expects more of the page);
++    /// where the gap being bridged began; where the last one ended, until
++    /// the page shows it is alive; and how many have been bridged.
++    bridge: bool,
++    gap_from: Option<u64>,
++    bridged_at: Option<u64>,
++    dropouts: u32,
+ }
+ 
+ impl Recipient {
+@@ -632,6 +651,10 @@ impl Recipient {
+             slips_seen: 0,
+             strayed: 0,
+             detector: Detector::new(fs),
++            bridge: false,
++            gap_from: None,
++            bridged_at: None,
++            dropouts: 0,
+         }
+     }
+ 
+@@ -689,6 +712,8 @@ impl Recipient {
+         self.strayed = 0;
+         self.slips_seen = self.rx.slips();
+         self.detector.disarm();
++        self.gap_from = None;
++        self.bridged_at = None;
+     }
+ 
+     /// The next thing to report, if there is one.
+@@ -703,7 +728,33 @@ impl Recipient {
+ 
+     /// Circuit 109: whether a page's carrier is being received.
+     pub fn carrier(&self) -> bool {
+-        self.detector.armed && self.detector.on
++        self.detector.armed && (self.detector.on || self.gap_from.is_some())
++    }
++
++    /// Whether a short fall in the page's carrier may be taken for a
++    /// dropout rather than its end: set while the page is known not to be
++    /// over yet (under error correction, a block whose RCP has not come).
++    pub fn bridge_dropouts(&mut self, on: bool) {
++        self.bridge = on;
++    }
++
++    /// The page is still arriving: a frame of it has come since the last
++    /// dropout was bridged.
++    pub fn page_alive(&mut self) {
++        self.bridged_at = None;
++    }
++
++    /// Dropouts bridged so far.
++    pub fn dropouts(&self) -> u32 {
++        self.dropouts
++    }
++
++    /// The page is over: circuit 109 off.
++    fn end_page(&mut self) {
++        self.leave();
++        self.rx.idle();
++        self.stage = Stage::Idle;
++        self.events.push_back(Event::PageEnded);
+     }
+ 
+     /// The received level, in decibels against a unit-power signal at the
+@@ -764,13 +815,30 @@ impl Recipient {
+                 self.finish_phase3(well);
+             }
+             Stage::Page if self.detector.gone() => {
+-                // 12.5.3.2: "If the received signal level falls below the
+-                // turn-off threshold as defined in 6.6.2, then the modem shall
+-                // turn OFF Circuit 109 and clamp Circuit 104."
+-                self.leave();
+-                self.rx.idle();
+-                self.stage = Stage::Idle;
+-                self.events.push_back(Event::PageEnded);
++                // A dropout in a page that is not over is bridged, up to
++                // DROPOUT_SECONDS. The receiver goes on through it: the
++                // silence keeps the symbol clock, and the frames it spoiled
++                // are error correction's to ask for again.
++                let max = (DROPOUT_SECONDS * self.fs) as u64;
++                if self.bridge && self.gap_from.is_none_or(|from| self.now - from < max) {
++                    self.gap_from.get_or_insert(self.now);
++                } else {
++                    // 12.5.3.2: "If the received signal level falls below the
++                    // turn-off threshold as defined in 6.6.2, then the modem
++                    // shall turn OFF Circuit 109 and clamp Circuit 104."
++                    self.end_page();
++                }
++            }
++            Stage::Page => {
++                if self.gap_from.take().is_some() {
++                    self.dropouts += 1;
++                    self.bridged_at = Some(self.now);
++                }
++                let alive = (ALIVE_SECONDS * self.fs) as u64;
++                if self.bridged_at.is_some_and(|at| self.now - at > alive) {
++                    // What came back was not the page.
++                    self.end_page();
++                }
+             }
+             _ => {}
+         }
+diff --git a/crates/fax/src/call.rs b/crates/fax/src/call.rs
+index ea7ce15..8a7d159 100644
+--- a/crates/fax/src/call.rs
++++ b/crates/fax/src/call.rs
+@@ -870,6 +870,17 @@ impl Call {
+         self.decoder.picture_part(from, to)
+     }
+ 
++    /// Under error correction, a block arriving whose end (RCP) has not come:
++    /// the page carrier going now would be a dropout, not the block's end.
++    pub fn ecm_block_open(&self) -> bool {
++        self.ecm && self.phase == Phase::Receiving && !self.collector.ended()
++    }
++
++    /// Frames of the block in hand that have arrived intact.
++    pub fn ecm_frames(&self) -> usize {
++        self.collector.count()
++    }
++
+     /// Pages finished so far in this call, taken or not.
+     pub fn pages_received(&self) -> usize {
+         self.pages_received
 diff --git a/crates/fax/src/t30.rs b/crates/fax/src/t30.rs
 index 54d5917..e2a3c49 100644
 --- a/crates/fax/src/t30.rs
@@ -35,3 +238,62 @@ index 54d5917..e2a3c49 100644
          .collect();
      for (slot, c) in fif.iter_mut().zip(kept.iter().rev()) {
          *slot = *c;
+diff --git a/crates/modem/src/faxcall.rs b/crates/modem/src/faxcall.rs
+index 5f6a3d9..d84205e 100644
+--- a/crates/modem/src/faxcall.rs
++++ b/crates/modem/src/faxcall.rs
+@@ -306,6 +306,11 @@ pub struct FaxCall {
+     /// Samples the source has held a turn T.30 asked for, waiting for the
+     /// modem to hear the recipient silent ([`V34_TURN_HOLD`]).
+     v34_held: u64,
++    /// Frames of the block in hand as last seen, at a V.34 recipient.
++    v34_frames: usize,
++    /// Dropouts in the page carrier ridden through: the total, and the
++    /// recipient's own count as last seen.
++    v34_dropouts: (u32, u32),
+     /// Samples for which the control channel's transmitter has had no bit of
+     /// T.30's waiting, for [`Call::tick`]'s `idle`.
+     v34_drained: u64,
+@@ -357,6 +362,8 @@ impl FaxCall {
+             v34_cap: None,
+             v34_turned: false,
+             v34_held: 0,
++            v34_frames: 0,
++            v34_dropouts: (0, 0),
+             v34_drained: 0,
+             far_menu: None,
+             joint_menu: None,
+@@ -632,6 +639,12 @@ impl FaxCall {
+ 
+     /// What the V.34 modem settled, for the far-end panel, in rows: nothing
+     /// until V.8 has agreed V.34.
++    /// Dropouts in a V.34 page carrier that were ridden through rather than
++    /// taken for the page's end.
++    pub fn v34_dropouts(&self) -> u32 {
++        self.v34_dropouts.0
++    }
++
+     pub fn v34_rows(&self) -> Vec<(&'static str, String)> {
+         let mut rows = Vec::new();
+         let facts = &self.v34_facts;
+@@ -1155,6 +1168,20 @@ impl FaxCall {
+                     if !bits.is_empty() {
+                         self.call.fast_bits(&bits);
+                     }
++                    // A block not yet over: a fall in its carrier is a
++                    // dropout to ride through, and each frame that comes
++                    // says the page is still there.
++                    modem.bridge_page_dropouts(self.call.ecm_block_open());
++                    let frames = self.call.ecm_frames();
++                    if frames > self.v34_frames {
++                        modem.page_alive();
++                    }
++                    self.v34_frames = frames;
++                    let seen = modem.page_dropouts();
++                    if seen > self.v34_dropouts.1 {
++                        self.v34_dropouts.0 += seen - self.v34_dropouts.1;
++                    }
++                    self.v34_dropouts.1 = seen;
+                     self.call.set_fast_carrier(modem.page_carrier());
+                 }
+ 

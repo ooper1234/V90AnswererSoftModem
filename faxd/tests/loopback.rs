@@ -139,3 +139,45 @@ fn colour_can_be_turned_off() {
     unsafe { std::env::remove_var("FAXD_COLOUR") };
     assert!(!a.call().error_correction());
 }
+
+/// Packets lost on the way to the answerer, put back as silence, in the
+/// middle of a colour page's block (as a live call through a bonded link
+/// did, 2026-11-29): 40 ms, then 100 ms. The answerer rides through them
+/// and error correction asks for what they spoiled; before, it took the
+/// first for the end of the block and the page was lost.
+#[test]
+fn dropouts_in_the_middle_of_a_block_do_not_end_the_page() {
+    let ink = vec![page(200, 7)];
+    let mut sender = Session::originate_pictures("5559999", ink, vec![Some(picture(1200, true))], true);
+    let mut answerer = Session::answer("5551000", true);
+    let mut to_answerer: VecDeque<Vec<i16>> = (0..4).map(|_| vec![0; FRAME]).collect();
+    let mut to_sender: VecDeque<Vec<i16>> = (0..4).map(|_| vec![0; FRAME]).collect();
+    let (mut receiving_for, mut drops) = (0usize, 0usize);
+    for _ in 0..(300 * 50) {
+        let heard_by_sender = to_sender.pop_front().unwrap();
+        let mut heard_by_answerer = to_answerer.pop_front().unwrap();
+        if answerer.call().phase_name() == "receiving the page" {
+            receiving_for += 1;
+            // Three seconds into a block: two frames lost, and a second
+            // later five more.
+            if (150..152).contains(&receiving_for) || (200..205).contains(&receiving_for) {
+                heard_by_answerer.iter_mut().for_each(|v| *v = 0);
+                drops += 1;
+            }
+        } else {
+            receiving_for = 0;
+        }
+        to_answerer.push_back(sender.frame(&heard_by_sender));
+        to_sender.push_back(answerer.frame(&heard_by_answerer));
+        if sender.ended() && answerer.ended() {
+            break;
+        }
+    }
+    let rows = answerer.results();
+    eprintln!("dropouts: {drops} frames silenced, {rows:?}");
+    assert!(drops >= 2, "the dropouts never happened");
+    assert_eq!(answerer.phase(), Phase::Done, "{rows:?} trouble {:?}", answerer.call().trouble());
+    assert_eq!(answerer.pictures().len(), 1, "{rows:?}");
+    assert!(drops >= 7, "the page was left at the first dropout: {rows:?}");
+    assert!(rows.iter().any(|r| r.0 == "dropouts"), "{rows:?}");
+}

@@ -220,6 +220,10 @@ impl Session {
             if recoveries > 0 {
                 rows.push(("recoveries", recoveries.to_string()));
             }
+            // Network dropouts in a page carrier, ridden through.
+            if c.v34_dropouts() > 0 {
+                rows.push(("dropouts", c.v34_dropouts().to_string()));
+            }
         } else if rate > 0 {
             rows.push(("modulation", match c.speed().modulation {
                 Modulation::V27ter => "V.27ter",

@@ -10,7 +10,13 @@
 //! ```text
 //! faxd [--listen 127.0.0.1:9120] [--dir /monitor/fax] [--id "5551000"] [--no-v34]
 //! faxd --send 127.0.0.1:9121 [--no-v34]   # a test sender: one test page
+//! faxd --replay <dir>/<call id>.in.cap      # an answered call again, offline
 //! ```
+//!
+//! With `FAXD_CAPTURE=<dir>`, each answered call's incoming audio is kept in
+//! `<dir>/<call id>.in.cap`, frame by frame as it was fed to the answerer
+//! (a little-endian u16 sample count, then the samples). The answerer is
+//! deterministic, so `--replay` goes through the call exactly as it went.
 
 use faxd::{call_id, tiff, Session};
 use std::io::{Read, Write};
@@ -69,6 +75,10 @@ fn main() {
             "--dir" => cfg.dir = args.next().expect("--dir PATH").into(),
             "--id" => cfg.id = args.next().expect("--id TEXT"),
             "--no-v34" => cfg.v34 = false,
+            "--replay" => {
+                let path = args.next().expect("--replay FILE");
+                std::process::exit(replay(&path, &cfg));
+            }
             "--mute" => cfg.mute = args.next().and_then(|v| v.parse().ok()).expect("--mute SECONDS"),
             other => {
                 eprintln!("faxd: unknown argument {other}");
@@ -144,6 +154,14 @@ fn serve(mut s: TcpStream, cfg: &Config) -> Result<(), String> {
         Session::answer(&cfg.id, cfg.v34)
     };
     let txt = cfg.dir.join(format!("{name}.txt"));
+    // The incoming audio, for --replay, when asked for.
+    let mut capture = std::env::var_os("FAXD_CAPTURE").filter(|_| !cfg.send).and_then(|d| {
+        let path = PathBuf::from(d).join(format!("{name}.in.cap"));
+        std::fs::File::create(&path)
+            .map_err(|e| eprintln!("faxd: call {name}: no capture, {}: {e}", path.display()))
+            .ok()
+            .map(std::io::BufWriter::new)
+    });
     if !cfg.send && id.is_some() {
         put(&txt, b"engine=binmodem\nstatus=RECEIVING\n").map_err(|e| format!("{}: {e}", txt.display()))?;
     }
@@ -206,6 +224,13 @@ fn serve(mut s: TcpStream, cfg: &Config) -> Result<(), String> {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if let Some(input) = input {
+            if let Some(cap) = capture.as_mut() {
+                let mut rec = (input.len() as u16).to_le_bytes().to_vec();
+                rec.extend(input.iter().flat_map(|v| v.to_le_bytes()));
+                if cap.write_all(&rec).is_err() {
+                    capture = None;
+                }
+            }
             let mut out = session.frame(&input);
             if cfg.send && started.elapsed().as_secs_f64() < cfg.mute {
                 out.iter_mut().for_each(|v| *v = 0);
@@ -234,6 +259,9 @@ fn serve(mut s: TcpStream, cfg: &Config) -> Result<(), String> {
             break;
         }
     }
+    if let Some(mut cap) = capture.take() {
+        let _ = cap.flush();
+    }
     let rows = session.results();
     eprintln!(
         "faxd: call {name}: {why} after {:.1} s: {}",
@@ -259,6 +287,45 @@ fn serve(mut s: TcpStream, cfg: &Config) -> Result<(), String> {
     }
     put(&txt, results_text(&rows).as_bytes()).map_err(|e| format!("{}: {e}", txt.display()))?;
     Ok(())
+}
+
+/// Go through a captured call again: the same frames into a fresh answerer,
+/// its phases as they change (time is the line's, from the frames), and how
+/// it ended. Pages go in `--dir` as `replay.pdf` if any arrived.
+fn replay(path: &str, cfg: &Config) -> i32 {
+    let Ok(bytes) = std::fs::read(path) else {
+        eprintln!("faxd: cannot read {path}");
+        return 1;
+    };
+    let mut session = Session::answer(&cfg.id, cfg.v34);
+    let (mut at, mut samples, mut last) = (0usize, 0usize, String::new());
+    while at + 2 <= bytes.len() {
+        let n = usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        at += 2;
+        let Some(body) = bytes.get(at..at + 2 * n) else { break };
+        at += 2 * n;
+        let frame: Vec<i16> = body.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        session.frame(&frame);
+        samples += n;
+        // Every T.30 frame either way, as it went.
+        for x in session.call_mut().take_exchange() {
+            println!("{:8.3} s   {} {:?}", samples as f64 / 8000.0, if x.ours { "sent " } else { "heard" }, x.frame);
+        }
+        let phase = session.call().phase_name().to_owned();
+        if phase != last {
+            println!("{:8.3} s {phase}", samples as f64 / 8000.0);
+            last = phase;
+        }
+    }
+    let rows = session.results();
+    println!("{}", rows.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
+    if let Some(pdf) = session.pdf() {
+        let out = cfg.dir.join("replay.pdf");
+        if put(&out, &pdf).is_ok() {
+            println!("pages in {}", out.display());
+        }
+    }
+    0
 }
 
 /// A page for the test sender: a frame, a cross, and bands of text-like

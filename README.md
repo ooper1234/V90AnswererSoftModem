@@ -85,8 +85,12 @@ simulation-tested at V.34 and V.17.
 `faxd` uses the fax engine of [BinModem](https://github.com/CasualArclamp/BinModem)
 5.10.0 (T.30 with ECM). Its source is in [faxd/](faxd/). The Docker build
 fetches BinModem at its `v5.10.0` tag, checks the commit, and applies
-`faxd/binmodem-5.10.0.patch`. That patch adds `faxd` to the workspace and lets
-the station name contain letters.
+`faxd/binmodem-5.10.0.patch`. That patch adds `faxd` to the workspace, lets
+the station name contain letters, and makes the V.34 receiver ride through a
+network dropout in the middle of an error-correction block instead of taking
+it for the end of the page (results then show `dropouts=`). With
+`FAXD_CAPTURE=<dir>`, faxd keeps each call's incoming audio, and
+`faxd --replay <file>` runs the call again offline.
 
 Each fax goes in one folder, named by its call id:
 

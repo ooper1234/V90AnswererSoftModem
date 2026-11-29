@@ -2,7 +2,8 @@
 # Super G3, V.17, V.29, V.27 ter; error correction, and greyscale and colour
 # pages as JPEG, T.30 Annex E) on an AudioSocket. BinModem is fetched at its
 # v5.10.0 tag and checked against the commit, faxd/ is added as a crate of
-# its workspace, and faxd/binmodem-5.10.0.patch applied.
+# its workspace, and faxd/binmodem-5.10.0.patch applied (station names with
+# letters; V.34 page dropouts ridden through).
 FROM rust:1-trixie AS build
 # BinModem's line crate builds its sound-card support (ALSA, PulseAudio,
 # PipeWire through bindgen) whatever is used; faxd itself links none of it.
