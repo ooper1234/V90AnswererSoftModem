@@ -47,6 +47,23 @@ ask_yes() {
     done
 }
 
+# section "Title": a heading numbered in the order the sections are shown
+SECTION=0
+section() { SECTION=$((SECTION + 1)); bold "$SECTION. $1"; }
+
+# ask_password VAR "Question": one that must be given (blank keeps the saved one)
+ask_password() {
+    local var=$1 q=$2 cur=${!1-} ans
+    while true; do
+        if [ -n "$cur" ]; then read -r -s -p "  $q [Enter keeps the saved one]: " ans || true
+        else read -r -s -p "  $q: " ans || true; fi
+        echo
+        if [ -n "$ans" ]; then printf -v "$var" '%s' "$ans"; return; fi
+        [ -n "$cur" ] && return
+        warn "The password is needed."
+    done
+}
+
 # ask_secret VAR "Question" (blank keeps the saved one, or makes one up)
 ask_secret() {
     local var=$1 q=$2 cur=${!1-} ans
@@ -111,27 +128,35 @@ need_setup() { [ -f "$GEN/stack.env" ] || die "Not set up yet. Run ./setup.sh fi
 
 questions() {
     local lan_ip lan_net
+    SECTION=0
     lan_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' | head -1)
     lan_net=$(ip -4 -o addr show 2>/dev/null | awk -v ip="${lan_ip:-x}" '$4 ~ "^"ip"/" {print $4}' | head -1)
     if [ -n "$lan_net" ] && command -v python3 >/dev/null; then
         lan_net=$(python3 -c "import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)" "$lan_net")
     fi
 
-    bold "1. A local ATA line"
+    section "A local ATA line"
     info "An ATA on your network (such as a Linksys PAP2) with a modem or fax machine"
     info "plugged into its phone port, dialling this server directly."
     ask_yes USE_ATA "Do you want a local ATA line?" "${USE_ATA:-y}"
+    if [ "$USE_ATA" = y ]; then
+        info "The ATA's SIP account: you will type these into the ATA."
+        ask ATA_USER "SIP username for the ATA" "${ATA_USER:-modem1}"
+        [[ $ATA_USER =~ ^[A-Za-z0-9_.-]+$ ]] || die "Use letters, digits, '.', '_' or '-' in the username."
+        ask_secret ATA_PASS "SIP password for the ATA"
+        ask MODEM_NUMBER "Number the modem or fax machine dials" "${MODEM_NUMBER:-5551000}"
+        [[ $MODEM_NUMBER =~ ^[0-9]+$ ]] || die "The number must be digits."
+    fi
 
-    echo; bold "2. This server"
+    echo; section "This server"
     ask LAN_IP "This server's address on your network" "${LAN_IP:-$lan_ip}"
     if [ "$USE_ATA" = y ]; then
         ask LAN_NET "Your local network (devices allowed to register as an ATA)" "${LAN_NET:-${lan_net:-192.168.1.0/24}}"
     else
         ask LAN_NET "Your local network" "${LAN_NET:-${lan_net:-192.168.1.0/24}}"
     fi
-    ask PUBLIC_IP "Public internet address, if callers come from a SIP provider through NAT (blank if not)" "${PUBLIC_IP-}"
 
-    echo; bold "3. What answers the calls"
+    echo; section "What answers the calls"
     info "a) modems and faxes on one number: every call is answered as a modem call,"
     info "   and a fax (its calling tone or V.8 call menu) is switched to the fax answerer"
     info "b) faxes only: every call is a fax"
@@ -153,34 +178,27 @@ questions() {
     done
     line_flags
 
-    echo; bold "4. A SIP provider"
+    echo; section "A SIP provider"
     info "A phone number people dial from anywhere, from a SIP provider."
     local trunk_def=${USE_TRUNK:-n}
     [ "$USE_ATA" = n ] && [ -z "${USE_TRUNK:-}" ] && trunk_def=y
     ask_yes USE_TRUNK "Use a SIP provider?" "$trunk_def"
     [ "$USE_ATA" = y ] || [ "$USE_TRUNK" = y ] || die "Calls need a way in: choose a local ATA line, a SIP provider, or both."
-
-    if [ "$USE_ATA" = y ]; then
-        echo; bold "5. The ATA's SIP account (you will type these into the ATA)"
-        ask ATA_USER "SIP username for the ATA" "${ATA_USER:-modem1}"
-        [[ $ATA_USER =~ ^[A-Za-z0-9_.-]+$ ]] || die "Use letters, digits, '.', '_' or '-' in the username."
-        ask_secret ATA_PASS "SIP password for the ATA"
-        ask MODEM_NUMBER "Number the modem or fax machine dials" "${MODEM_NUMBER:-5551000}"
-        [[ $MODEM_NUMBER =~ ^[0-9]+$ ]] || die "The number must be digits."
-    fi
-
     if [ "$USE_TRUNK" = y ]; then
-        echo; bold "6. The SIP provider (from your provider's account page)"
+        info "From your provider's account page:"
         ask TRUNK_HOST "Provider's SIP server (host or host:port)" "${TRUNK_HOST-}"
         [ -n "$TRUNK_HOST" ] || die "The provider's SIP server is needed."
         ask TRUNK_USER "Account username / number" "${TRUNK_USER-}"
         ask TRUNK_AUTH_USER "Authentication username" "${TRUNK_AUTH_USER:-$TRUNK_USER}"
-        ask_secret TRUNK_PASS "Account password"
+        ask_password TRUNK_PASS "Account password"
         ask_yes TRUNK_REGISTER "Register with the provider (needed for most accounts)?" "${TRUNK_REGISTER:-y}"
+        ask PUBLIC_IP "This network's public internet address, if this server is behind a router (blank if not)" "${PUBLIC_IP-}"
         info "Every call the provider sends is answered here."
+    else
+        PUBLIC_IP=""
     fi
 
-    echo; bold "7. Ports"
+    echo; section "Ports"
     ask SIP_PORT "SIP port (UDP)" "${SIP_PORT:-5060}"
     ask RTP_START "First RTP audio port (UDP; 100 are used)" "${RTP_START:-10000}"
     ask PACER_PORT "Internal AudioSocket port" "${PACER_PORT:-9310}"
@@ -188,7 +206,7 @@ questions() {
     RTP_END=$((RTP_START + 99)); ANSWERER_PORT=$((PACER_PORT + 1)); FAX_PORT=$((PACER_PORT + 2))
 
     if [ "$MODEM" = y ]; then
-        echo; bold "8. Modem modes"
+        echo; section "Modem modes"
         info "V.90, V.34, V.32bis, V.22bis, V.23, Bell 103, V.21 and HST are always on."
         ask_yes X2 "U.S. Robotics x2 (56k; needs a u-law line)" "${X2:-y}"
         ask_yes PCM_UP "V.92 PCM upstream (faster uploads; experimental)" "${PCM_UP:-y}"
@@ -201,7 +219,7 @@ questions() {
     fi
 
     if [ "$FAX" = y ]; then
-        echo; bold "9. Fax"
+        echo; section "Fax"
         info "The fax answerer takes V.34 (Super G3, up to 33600), V.17, V.29 and V.27 ter,"
         info "and saves each fax as a PDF."
         ask FAX_ID "Station name the fax sends to callers (up to 20 characters)" "${FAX_ID:-SoftFax}"
