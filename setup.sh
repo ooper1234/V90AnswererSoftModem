@@ -202,8 +202,16 @@ need_setup() { [ -f "$GEN/stack.env" ] || die "Not set up yet. Run ./setup.sh fi
 questions() {
     local lan_ip lan_net
     SECTION=0
-    lan_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' | head -1)
-    lan_net=$(ip -4 -o addr show 2>/dev/null | awk -v ip="${lan_ip:-x}" '$4 ~ "^"ip"/" {print $4}' | head -1)
+    # setup.exe on Windows runs this in a container inside Docker Desktop's
+    # VM, where the routes are the VM's: it passes the PC's own LAN address
+    # and network in V90_LAN_IP and V90_LAN_NET instead.
+    if [ -n "${V90_LAN_IP:-}" ]; then
+        lan_ip=$V90_LAN_IP
+        lan_net=${V90_LAN_NET:-}
+    else
+        lan_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' | head -1)
+        lan_net=$(ip -4 -o addr show 2>/dev/null | awk -v ip="${lan_ip:-x}" '$4 ~ "^"ip"/" {print $4}' | head -1)
+    fi
     if [ -n "$lan_net" ] && command -v python3 >/dev/null; then
         lan_net=$(python3 -c "import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)" "$lan_net")
     fi

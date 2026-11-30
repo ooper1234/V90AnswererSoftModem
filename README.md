@@ -119,7 +119,7 @@ faxd --listen 127.0.0.1:9312 --dir /var/spool/fax --id SoftFax
 
 ## What you need
 
-- A Linux machine (or Docker).
+- A Linux machine with Docker, or Windows with Docker Desktop (see below).
 - Asterisk with `app_audiosocket`.
 - A phone line into Asterisk that stays G.711 end to end: an ATA (such as a
   Linksys PAP2) with a modem on its phone port, or a SIP trunk that does
@@ -127,16 +127,38 @@ faxd --listen 127.0.0.1:9312 --dir /var/spool/fax --id SoftFax
 
 ## Quick setup (all in one)
 
-On a Linux machine with Docker (the script offers to install it on Debian
-or Ubuntu). It is Linux only for now: on Windows, under WSL2 or Docker
-Desktop, the containers are not on your local network, so an ATA cannot
-reach them without extra networking setup.
+The Releases page has an installer for each system. Each one downloads the
+code (or updates the copy it made before, keeping your answers) and then
+runs `setup.sh`, which asks the questions, builds and starts everything.
+
+**Linux** (the script offers to install Docker on Debian or Ubuntu):
+
+```sh
+curl -fsSLO https://github.com/ooper1234/V90AnswererSoftModem/releases/latest/download/install.sh
+bash install.sh            # into ~/V90AnswererSoftModem; or: bash install.sh /opt/v90
+```
+
+**Windows**: download `setup.exe` and run it. It needs
+[Docker Desktop](https://www.docker.com/products/docker-desktop/) 4.34 or
+later with host networking on (Settings > Resources > Network > *Enable
+host networking*), because the containers use host networking to be on
+your local network. It checks both, offers to install Docker Desktop with
+winget, puts the code in `%USERPROFILE%\V90AnswererSoftModem` (or
+`--dir D:\v90`), and runs `setup.sh` in a small helper container. Allow
+Docker Desktop through Windows Firewall on private networks when asked.
+`setup.exe status`, `logs`, `restart`, `stop` and `uninstall` do what
+`./setup.sh` does with them. Windows is new and less tested than Linux.
+
+Or by hand, on Linux:
 
 ```sh
 git clone https://github.com/ooper1234/V90AnswererSoftModem.git
 cd V90AnswererSoftModem
 ./setup.sh
 ```
+
+To build the Release files: `tools/setup-windows/build.sh` (Go 1.22+)
+writes `dist/setup.exe`, `dist/install.sh` and `dist/SHA256SUMS`.
 
 It asks for everything it needs: this machine's address, whether modems
 call through an ATA or a SIP provider (or both), the ATA's account or the
