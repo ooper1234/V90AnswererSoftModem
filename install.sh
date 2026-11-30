@@ -19,7 +19,7 @@ bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
 die()  { printf '\033[31mError: %s\033[0m\n' "$*" >&2; exit 1; }
 
-[ "$(uname -s)" = Linux ] || die "This installer is for Linux. On Windows, use setup.exe."
+[ "$(uname -s)" = Linux ] || die "This installer is for Linux. On Windows, use Windows_Install.exe."
 
 # Something to fetch with: git if there is one, otherwise a tarball.
 fetch_tarball() {

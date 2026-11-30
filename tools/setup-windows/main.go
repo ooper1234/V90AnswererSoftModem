@@ -67,7 +67,19 @@ RUN apk add --no-cache bash python3 curl iproute2 coreutils gawk grep sed tar \
 var (
 	dryRun bool
 	paused = true
+	// This program's own file name, as the person who ran it knows it
+	// (a Release may call it Windows_Install.exe).
+	self = filepath.Base(os.Args[0])
 )
+
+func usage() {
+	w := flag.CommandLine.Output()
+	fmt.Fprintf(w, "Usage: %s [options] [command]\n\n", self)
+	fmt.Fprintf(w, "With no command: download or update the V.90 modem server and run its setup.\n")
+	fmt.Fprintf(w, "Commands (the same as ./setup.sh): status, logs, restart, stop, uninstall\n\n")
+	fmt.Fprintf(w, "Options:\n")
+	flag.PrintDefaults()
+}
 
 func main() {
 	home, _ := os.UserHomeDir()
@@ -76,6 +88,7 @@ func main() {
 	noUpdate := flag.Bool("no-update", false, "use the copy in the folder as it is")
 	flag.BoolVar(&dryRun, "dry-run", false, "say what would be run, and run nothing")
 	noPause := flag.Bool("no-pause", false, "do not wait for Enter before closing")
+	flag.Usage = usage
 	flag.Parse()
 	paused = !*noPause
 	args := flag.Args()
@@ -115,7 +128,7 @@ func run(dir, branch string, noUpdate bool, args []string) error {
 	case noUpdate || !setupOnly:
 		if _, err := os.Stat(filepath.Join(dir, "setup.sh")); err != nil {
 			if !setupOnly {
-				return fmt.Errorf("%s is not set up yet; run setup.exe with nothing after it first", dir)
+				return fmt.Errorf("%s is not set up yet; run %s with nothing after it first", dir, self)
 			}
 			return fmt.Errorf("there is no setup.sh in %s", dir)
 		}
@@ -160,10 +173,10 @@ func ensureDocker() error {
 				return fmt.Errorf("winget could not install Docker Desktop: %v", err)
 			}
 			info("Docker Desktop is installed. Start it (and sign out and in again if")
-			info("Windows asks you to), turn on host networking, then run setup.exe again.")
-			return errors.New("run setup.exe again once Docker Desktop has started")
+			info("Windows asks you to), turn on host networking, then run " + self + " again.")
+			return fmt.Errorf("run %s again once Docker Desktop has started", self)
 		}
-		return errors.New("install Docker Desktop, then run setup.exe again")
+		return fmt.Errorf("install Docker Desktop, then run %s again", self)
 	}
 	if dryRun {
 		info("(dry run) would check: docker info")
@@ -180,17 +193,17 @@ func ensureDocker() error {
 		deadline := time.Now().Add(3 * time.Minute)
 		for !dockerUp() {
 			if time.Now().After(deadline) {
-				return errors.New("Docker did not start; open Docker Desktop, wait until it says it is running, then run setup.exe again")
+				return fmt.Errorf("Docker did not start; open Docker Desktop, wait until it says it is running, then run %s again", self)
 			}
 			time.Sleep(3 * time.Second)
 		}
 	}
 	out, _ := exec.Command("docker", "info", "--format", "{{.OSType}}").Output()
 	if strings.TrimSpace(string(out)) != "linux" {
-		return errors.New("Docker Desktop is set to Windows containers; right-click its tray icon, choose \"Switch to Linux containers...\", then run setup.exe again")
+		return fmt.Errorf("Docker Desktop is set to Windows containers; right-click its tray icon, choose \"Switch to Linux containers...\", then run %s again", self)
 	}
 	if exec.Command("docker", "compose", "version").Run() != nil {
-		return errors.New("Docker Compose is missing; update Docker Desktop, then run setup.exe again")
+		return fmt.Errorf("Docker Compose is missing; update Docker Desktop, then run %s again", self)
 	}
 	ok("Docker Desktop is running")
 	return nil
@@ -232,7 +245,7 @@ func checkHostNetworking() error {
 		info("The server's containers use host networking, so phones and SIP providers")
 		info("can reach them. Turn it on in Docker Desktop:")
 		info("  Settings > Resources > Network > \"Enable host networking\" (Docker Desktop 4.34 or later)")
-		info("then Apply & restart, and run setup.exe again.")
+		info("then Apply & restart, and run " + self + " again.")
 		return errors.New("host networking is not on")
 	}
 	ok("Host networking reaches Windows")

@@ -131,14 +131,16 @@ The Releases page has an installer for each system. Each one downloads the
 code (or updates the copy it made before, keeping your answers) and then
 runs `setup.sh`, which asks the questions, builds and starts everything.
 
-**Linux** (the script offers to install Docker on Debian or Ubuntu):
+Get them from the [latest release](https://github.com/ooper1234/V90AnswererSoftModem/releases/latest).
+
+**Linux** (the script offers to install Docker on Debian or Ubuntu): download
+`Linux_Install_<version>.sh`, then
 
 ```sh
-curl -fsSLO https://github.com/ooper1234/V90AnswererSoftModem/releases/latest/download/install.sh
-bash install.sh            # into ~/V90AnswererSoftModem; or: bash install.sh /opt/v90
+bash Linux_Install_*.sh    # into ~/V90AnswererSoftModem; or: bash Linux_Install_*.sh /opt/v90
 ```
 
-**Windows**: download `setup.exe` and run it. It needs
+**Windows**: download `Windows_Install_<version>.exe` and run it. It needs
 [Docker Desktop](https://www.docker.com/products/docker-desktop/) 4.34 or
 later with host networking on (Settings > Resources > Network > *Enable
 host networking*), because the containers use host networking to be on
@@ -146,7 +148,7 @@ your local network. It checks both, offers to install Docker Desktop with
 winget, puts the code in `%USERPROFILE%\V90AnswererSoftModem` (or
 `--dir D:\v90`), and runs `setup.sh` in a small helper container. Allow
 Docker Desktop through Windows Firewall on private networks when asked.
-`setup.exe status`, `logs`, `restart`, `stop` and `uninstall` do what
+Run it with `status`, `logs`, `restart`, `stop` or `uninstall` after it to do what
 `./setup.sh` does with them. Windows is new and less tested than Linux.
 
 Or by hand, on Linux:
@@ -157,8 +159,9 @@ cd V90AnswererSoftModem
 ./setup.sh
 ```
 
-To build the Release files: `tools/setup-windows/build.sh` (Go 1.22+)
-writes `dist/setup.exe`, `dist/install.sh` and `dist/SHA256SUMS`.
+To build the Release files (Go 1.22+): `tools/setup-windows/build.sh v1.0.1`
+writes `dist/Windows_Install_V1.0.1.exe`, `dist/Linux_Install_V1.0.1.sh` and
+`dist/SHA256SUMS`.
 
 It asks for everything it needs: this machine's address, whether modems
 call through an ATA or a SIP provider (or both), the ATA's account or the
