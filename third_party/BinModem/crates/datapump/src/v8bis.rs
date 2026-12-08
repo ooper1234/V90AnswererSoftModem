@@ -132,7 +132,14 @@ pub(crate) fn framed_bits(bytes:&[u8])->Vec<bool> {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq)]
-pub enum Output {Sample(f64),Start(Role),QuickConnect {lapm:bool,ucode:u8},Fallback}
+pub enum Output {
+    Sample(f64),
+    Start(Role),
+    /// V.8 bis selected K56flex: V.8 follows, then K56flex.
+    StartK56(Role),
+    QuickConnect {lapm:bool,ucode:u8},
+    Fallback,
+}
 
 /// The answering end's V.8 bis: BinModem 4's station ([`crate::v8bis_station`])
 /// opening with CRe, with this server's V.92 QC2a request watched for
@@ -143,6 +150,8 @@ pub struct Answerer {
     /// QC2a arrives as a V.8 bis-shaped frame the station does not know.
     qc:MessageRx,
     done:bool,
+    /// V.8 bis is offering K56flex.
+    k56:bool,
 }
 impl Answerer {
     pub fn new(fs:f64,ours:Modulations,lapm:bool)->Self {Self::offering(fs,ours,lapm,false)}
@@ -157,7 +166,29 @@ impl Answerer {
         // One CRe: a caller with no V.8 bis is kept from its answer tone for
         // 3.4 s rather than 9.4 s.
         let station=crate::v8bis_station::Station::answering(M::data(K::Cl,id,data),Signal::CRe,fs).attempts(1);
-        Self {station,qc:MessageRx::new(fs,true),done:false}
+        Self {station,qc:MessageRx::new(fs,true),done:false,k56:false}
+    }
+    /// V.8 bis offering K56flex: the ordinary offering's standard fields,
+    /// with K56flex's block — the one a real K56flex server sent — in the
+    /// non-standard field, so a K56flex caller selects it while a plain
+    /// V.8 bis caller still finds the modulations it can use. CRe at the
+    /// messages' level, one attempt with a two-second wait so a caller
+    /// without V.8 bis reaches its answer tone soon after.
+    pub fn offering_k56(fs:f64,ours:Modulations,lapm:bool,pcm:bool)->Self {
+        use v8::bis::{Data,Identification,Kind as K,Message as M,Network,Signal};
+        let data=Data {v42:lapm,v34:ours.contains(Modulation::V34Duplex),
+            v32bis:ours.contains(Modulation::V32bis),v22bis:ours.contains(Modulation::V22bis),
+            v90_digital:pcm,v92_digital:pcm,non_standard:true,..Data::default()};
+        let id=Identification {v8:true,ack1:true,non_standard:true,
+            network:pcm.then(||Network {digital:true,..Network::default()}),
+            ..Identification::default()};
+        let mut cl=M::data(K::Cl,id,data);
+        cl.non_standard=crate::k56::ns::capabilities(false).non_standard;
+        let station=crate::v8bis_station::Station::answering(cl,Signal::CRe,fs)
+            .attempts(1)
+            .patience(2.0)
+            .loud_opening(true);
+        Self {station,qc:MessageRx::new(fs,true),done:false,k56:true}
     }
     pub fn phase(&self)->&'static str {self.station.phase()}
     pub fn step(&mut self,line:f64)->Output {
@@ -183,7 +214,8 @@ impl Answerer {
                 eprintln!("V.8bis: selected {:?}, {} the answering modem",sel.modulation(),
                     if sel.answer {"this end is"} else {"the far end is"});
                 // 9.9: the station that received the MS answers what follows.
-                Output::Start(if sel.answer {Role::Answering} else {Role::Calling})
+                let role=if sel.answer {Role::Answering} else {Role::Calling};
+                if self.k56 && sel.k56() {Output::StartK56(role)} else {Output::Start(role)}
             }
             Status::Failed(why)=> {self.done=true;eprintln!("V.8bis: gave up: {why}");Output::Fallback}
         }
@@ -229,6 +261,81 @@ mod tests {
             assert_eq!(sel.modulation(),Some(v8::bis::Modulation::V92),"delay {delay}");
         }
     }
+    #[test]
+    fn a_k56flex_caller_selects_k56flex_and_the_server_starts_it() {
+        use std::collections::VecDeque;
+        use crate::k56;
+        use crate::v8bis_station::{OnCr, OnMr, Station, Status as BisStatus};
+        let fs = 8000.0;
+        // The server offers K56flex: CRe, its CL, ACK(1), then V.8.
+        let mut server = Answerer::offering_k56(fs,
+            Modulations::of(&[Modulation::V34Duplex,Modulation::V32bis,Modulation::V22bis]),true,true);
+        // The caller answers CRe with CRd and selects K56flex with the MS
+        // of a real Rockwell client.
+        let caller_caps = k56::ns::capabilities(false);
+        let mut caller = Station::calling(caller_caps, fs)
+            .replying(OnMr::Ms, OnCr::Crd)
+            .dialling_k56(true);
+        let mut up = VecDeque::from(vec![0.0; (0.020 * fs) as usize]);
+        let mut down = up.clone();
+        let mut started = None;
+        for _ in 0..(fs * 8.0) as usize {
+            let heard = up.pop_front().unwrap();
+            match server.step(heard) {
+                Output::Sample(v) => down.push_back(v),
+                Output::StartK56(role) => { started = Some(role); break; }
+                other => panic!("server gave {other:?}"),
+            }
+            let c = caller.step(down.pop_front().unwrap());
+            up.push_back(c);
+        }
+        assert_eq!(started, Some(Role::Answering), "K56flex not selected");
+        let mut selected = false;
+        for _ in 0..(fs * 1.0) as usize {
+            if caller.status() != BisStatus::Running { break; }
+            caller.step(down.pop_front().unwrap_or(0.0));
+        }
+        if let BisStatus::Selected(sel) = caller.status() {
+            selected = sel.k56();
+        }
+        assert!(selected, "the caller did not select K56flex");
+    }
+
+    /// A plain V.8 bis caller, with no K56flex of its own, against a server
+    /// offering K56flex: it selects what the standard field carries, and
+    /// V.8 follows as usual — the K56flex block must not lock the line.
+    #[test]
+    fn a_plain_v8bis_caller_still_selects_over_a_k56flex_offering() {
+        use std::collections::VecDeque;
+        use v8::bis::{Data,Identification,Kind as K,Message as M};
+        use crate::v8bis_station::{OnCr,OnMr,Station,Status};
+        let fs=8000.0;
+        let modes=Modulations::of(&[Modulation::V34Duplex,Modulation::V32bis,Modulation::V22bis]);
+        let mut server=Answerer::offering_k56(fs,modes,true,true);
+        let caps=M::data(K::Cl,Identification {v8:true,ack1:true,..Identification::default()},
+            Data {v42:true,v34:true,v32bis:true,v22bis:true,v90_digital:true,v92_digital:true,..Data::default()});
+        let mut caller=Station::calling(caps,fs).replying(OnMr::Ms,OnCr::Crd);
+        let mut up=VecDeque::from(vec![0.0;(0.020*fs) as usize]);let mut down=up.clone();
+        let mut started=None;
+        for _ in 0..(fs*8.0) as usize {
+            let heard=up.pop_front().unwrap();
+            match server.step(heard) {
+                Output::Sample(v)=>down.push_back(v),
+                Output::Start(role)=>{started=Some(role);break;}
+                other=>panic!("server gave {other:?}"),
+            }
+            let c=caller.step(down.pop_front().unwrap());up.push_back(c);
+        }
+        assert_eq!(started,Some(Role::Answering),"plain caller got no V.8 start");
+        for _ in 0..(fs*1.0) as usize {
+            if caller.status()!=Status::Running {break;}
+            caller.step(down.pop_front().unwrap_or(0.0));
+        }
+        let Status::Selected(sel)=caller.status() else {panic!("caller: {:?}",caller.status())};
+        assert!(!sel.k56(),"plain caller selected K56flex");
+        assert!(sel.modulation().is_some(),"plain caller selected nothing");
+    }
+
     #[test]
     fn published_information_field_and_crc_framing() {
         let msg=Message::capabilities(Kind::Ms,Modulations::of(&[Modulation::V34Duplex]),true);

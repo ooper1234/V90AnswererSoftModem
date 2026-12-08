@@ -29,6 +29,7 @@ line.
 | V.92 PCM upstream | up to 56 000 / 48 000 | V.8, caller offers V.92; needs `V92_PCM_UPSTREAM=1` | Experimental |
 | V.92 Quick Connect, modem-on-hold | as V.90 | V.8 / V.8bis | Experimental |
 | U.S. Robotics x2 | up to 56 000 / 33 600 | caller's x2 marker in V.34 phase 2; needs `V90_X2=1`, mu-law only | Experimental |
+| K56flex | 32 000–56 000 / V.34 upstream | V.8 bis selects it; needs `V90_K56=1` | Simulation-tested |
 | V.34 | up to 33 600 | V.8, or fallback from failed V.90 training | Live-tested |
 | V.32bis / V.32 | 14 400 / 9 600 | V.8, or a legacy caller's AA tone | Live-tested |
 | V.22bis / V.22 | 2 400 / 1 200 | V.8, or the legacy probe | Live-tested |
@@ -52,7 +53,9 @@ firmware. Its training and pulse shapes are not the Courier's, so a real
 U.S. Robotics Courier may not connect; BinModem dialling with `AT+MS=HST`
 does. HST 16 800 and 4 800 are not implemented.
 
-**Not supported:** K56flex (never published), V.32terbo, V.FC.
+**Not supported:** V.32terbo, V.FC. K56flex (1997 Rockwell/Lucent PCM
+scheme) is answered when `V90_K56=1` and the caller selects it in V.8 bis;
+it has only been tested in simulation.
 
 ## Fax on the same number
 
@@ -286,6 +289,7 @@ option on and `0` off.
 | Variable | setup.sh | Effect |
 |---|---|---|
 | `V90_X2` | asked | Answer U.S. Robotics x2 callers (mu-law lines only) |
+| `V90_K56` | asked | Answer K56flex callers, selected by V.8 bis (simulation-tested). An alternative to `V90_X2`, not a setting to combine with it |
 | `V92_PCM_UPSTREAM` | asked | Offer V.92 PCM upstream |
 | `V92_PCM_ECHO` | `1` | `1`: design the upload for a line with echo (safe on every line). `auto`: decide per call from the echo canceller, faster on echo-free digital lines |
 | `V92_QUICK_CONNECT`, `V92_QC_ANSWER` | asked (Quick Connect) | Answer V.92 Quick Connect |

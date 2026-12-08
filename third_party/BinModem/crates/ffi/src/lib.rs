@@ -3192,6 +3192,35 @@ fn x2_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("V90_X2").as_deref() == Ok("1"))
 }
 
+/// The root-mean-square of a signal, for the diagnostics below.
+fn rms(x: &[f64]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt()
+}
+
+/// BM_ECHO_BYPASS=1: give every stage the raw line instead of the cancelled
+/// one, leaving the canceller running but unused. Diagnostic only.
+fn echo_bypass_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BM_ECHO_BYPASS").is_some())
+}
+
+/// BM_ECHO_TRACE=1: report the raw line against the cancelled one, and the
+/// canceller's own delay and peak, once every 267 samples of it.
+fn echo_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BM_ECHO_TRACE").is_some())
+}
+
+/// V90_K56=1: answer with K56flex after V.8 bis selects it, for callers
+/// that offer K56flex (Rockwell/Lucent and compatibles). Off by default.
+fn k56_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("V90_K56").as_deref() == Ok("1"))
+}
+
 /// V.8 as this end runs it: the menu, PCM pairing, LAPM and V.92 quick
 /// connect as configured. Used at the start of a call, and again when a
 /// V.92 modem-on-hold brings the caller back through phase 1.
@@ -3216,6 +3245,11 @@ fn v8_modem(v8role: v8line::Role, answer: bool, want_v34: bool, want_v90: bool) 
                     Access { digital: true, ..Access::default() },
                 );
             }
+        }
+        // K56flex is selected by V.8 bis, and V.8 then agrees V.34: a JM
+        // that selected V.90 would end K56flex.
+        if want_v90 && answer && k56_enabled() {
+            v8m = v8m.offering_k56_v8bis();
         }
         if !want_v90 || v90_error_control() {
             v8m = v8m.offering_lapm();
@@ -3289,6 +3323,7 @@ pub struct Answerer {
     /// A bounded raw receive window spanning the end of V.8. A caller's
     /// first INFO0 may begin before our handover silence has finished.
     v8_receive_tail: VecDeque<f64>,
+    echo_trace: Vec<(f64, f64)>,
     /// Whether the replay has been given a path and armed.
     abc_armed: bool,
     /// The V.90 modem's own sample count, read inside the stage match and used
@@ -3419,7 +3454,7 @@ impl Answerer {
             v34::phase2::Role::Call
         };
         let mut v8m = v8_modem(v8role, answer, want_v34, want_v90);
-        if answer && std::env::var("V8BIS_ENABLE").as_deref()==Ok("1") {
+        if answer && std::env::var("V8BIS_ENABLE").as_deref()==Ok("1") && !v8m.k56_bis() {
             v8m=v8m.offering_v8bis();
         }
         Self {
@@ -3456,6 +3491,7 @@ impl Answerer {
             capture: std::env::var_os("BM_CAPTURE").map(|d| Capture::new(std::path::Path::new(&d))),
         v90_origin: 0,
         v8_receive_tail: VecDeque::new(),
+        echo_trace: Vec::new(),
         v90_now: 0,
         abc_armed: false,
         echo_state_done: false,
@@ -3564,7 +3600,7 @@ fn start_error_control(&mut self) {
     fn v34_carrier_up(&self) -> bool {
         match &self.stage {
             Stage::V34(m) => matches!(m.status(), v34::startup::Status::Connected { .. }),
-            Stage::V90(m) => !m.is_v90() && matches!(m.status(), v90::startup::Status::Connected { .. }),
+            Stage::V90(m) => !m.is_v90() && !m.is_k56() && matches!(m.status(), v90::startup::Status::Connected { .. }),
             _ => false,
         }
     }
@@ -3658,6 +3694,21 @@ fn start_error_control(&mut self) {
         self.status = BM_RUNNING;
     }
 
+    /// V.8 bis selected K56flex: V.8 then agreed V.34, and phase 2's
+    /// INFO1a says K56flex when the client's INFO1c accepts it.
+    fn start_k56(&mut self) {
+        self.v90_origin = self.samples;
+        let habits = match std::env::var("V90_TRN1D").ok().and_then(|v| v.parse::<f64>().ok()) {
+            Some(trn1d) if trn1d > 0.0 => v90::digital::Habits { trn1d, ..v90::digital::Habits::LIVE_SERVER },
+            _ => v90::digital::Habits::LIVE_SERVER,
+        };
+        let modem = v90::startup::Digital::k56(0.0).with_habits(habits);
+        self.v8_receive_tail.clear();
+        eprintln!("BinModem: V.8 bis selected K56flex: answering with K56flex on offer");
+        self.stage = Stage::V90(Box::new(modem));
+        self.status = BM_RUNNING;
+    }
+
     /// V.8 ended without pairing this end as the digital half -- the far
     /// end is a plain V.34 modem, or the exchange never settled. Hand the
     /// rest of the call to the 16 kHz V.34 stage exactly as `bm_create`
@@ -3702,20 +3753,49 @@ fn start_error_control(&mut self) {
         // This is a current phase, not a latched "once connected" flag.
         // Retraining must not feed training tones into the data-mode fitter.
         self.v90_in_data = matches!(&self.stage, Stage::V90(m)
-            if m.is_v90() && matches!(m.status(), v90::startup::Status::Connected { .. }));
+            if (m.is_v90() || m.is_k56()) && matches!(m.status(), v90::startup::Status::Connected { .. }));
         // The digital wrapper can now be carrying V.34. Use V.34's stable
         // data-mode echo filter once that fallback has connected.
-        self.echo.frozen = self.v34_carrier_up();
+        let carrier_up = self.v34_carrier_up();
+        // V.8 signalling is 300 bit/s FSK at 980/1180 and 1650/1850 Hz, far
+        // from the wideband path this filter models, and the V.8 stage takes
+        // the raw line anyway. A lock taken there is a fit to nothing: it
+        // measures the far end's tones against our own at some lag the two
+        // happen to line up on, and once taken it keeps subtracting that
+        // phantom from the wideband phases that follow. Freeze it here.
+        let v8_signalling = matches!(self.stage, Stage::V8(_));
+        self.echo.frozen = carrier_up || v8_signalling;
         // Preserve the legacy connected-state flag for the sample canceller.
-        self.echo.data = self.status == BM_CONNECTED || self.echo.frozen;
+        self.echo.data = self.status == BM_CONNECTED || carrier_up;
         // A fit to simultaneous far-end data can cancel part of that signal,
         // even when another segment of the same stream scores better. A live
         // commit preceded sustained receive-lock loss. Keep the trained path
         // by default; data-window refitting is an explicit experimental opt-in.
         self.update_echo_tracking();
         self.echo.hold_fits = matches!(&self.stage, Stage::V90(m)
-            if m.is_v90() && (m.phase().starts_with("V.90 phase 4") || self.v90_in_data));
-        let x = prof!("echo", self.echo.sample(input as f64 / 32768.0));
+            if (m.is_v90() || m.is_k56()) && (m.phase().starts_with("V.90 phase 4") || self.v90_in_data));
+        let raw_in = input as f64 / 32768.0;
+        // BM_ECHO_BYPASS=1: hand every stage the raw line, as the V.8 stage
+        // now always does. A diagnostic for telling a canceller fault from a
+        // line fault; not a setting to ship.
+        let cancelled = if echo_bypass_on() { raw_in } else { prof!("echo", self.echo.sample(raw_in)) };
+        let x = cancelled;
+        if echo_trace_on() {
+            self.echo_trace.push((raw_in, x));
+            if self.echo_trace.len() == 267 {
+                let raw_rms = rms(&self.echo_trace.iter().map(|p| p.0).collect::<Vec<f64>>());
+                let x_rms = rms(&self.echo_trace.iter().map(|p| p.1).collect::<Vec<f64>>());
+                eprintln!(
+                    "echo-trace {:.3}s raw={:.5} x={:.5} delay={} peak={:.2}",
+                    self.samples as f64 / LINE_FS,
+                    raw_rms,
+                    x_rms,
+                    self.echo.delay,
+                    self.echo.peak
+                );
+                self.echo_trace.clear();
+            }
+        }
         let y = match &mut self.stage {
             Stage::V8(m) => {
                 // 160 ms covers a complete INFO0 and the receive filters'
@@ -3729,7 +3809,16 @@ fn start_error_control(&mut self) {
                 if self.echo.peak>=0.3 {
                     m.set_quick_connect_round_trip(self.echo.delay as f64/LINE_FS);
                 }
-                let sample=prof!("v8", m.step_with_handshake_input(x, input as f64 / 32768.0));
+                // The raw line, not the cancelled one. V.8 is 300 bit/s FSK on
+                // bands nowhere near the wideband path the canceller is fitted
+                // to: this end's JM sits at 1650/1850 while the CM it has to
+                // hear sits at 980/1180, so an echo of the first cannot land in
+                // the second. The canceller's own residual can, though, and on
+                // a line whose echo it cannot find it does: a recorded K56flex
+                // call lost the caller's last two octets to it, one of them a
+                // zero of the CJ, and the handover never happened. The V.8 bis
+                // station alongside has always been given the raw line.
+                let sample=prof!("v8", m.step(raw_in));
                 let out=sample*if m.pcm_output() {1.0} else {0.3};
                 let status = m.status();
                 if m.fax_called() && self.status != BM_FAX_CALL {
@@ -3775,7 +3864,9 @@ fn start_error_control(&mut self) {
                     // end. Same fallback the answers below take.
                     v8line::Status::Agreed(Modulation::V34Duplex) => {
                         self.lapm_declared = lapm;
-                        if self.want_v90 && x2_enabled() && m.x2_offered() {
+                        if self.want_v90 && m.k56_agreed() {
+                            self.start_k56();
+                        } else if self.want_v90 && x2_enabled() && m.x2_offered() {
                             self.start_x2();
                         } else {
                             self.fall_to_v34();
@@ -3846,7 +3937,7 @@ fn start_error_control(&mut self) {
                         self.lapm_without_detection |= self.lapm_declared && m.v34().phase2().v92_negotiated();
                         self.rate_tx = transmit as c_int;
                         self.rate_rx = receive as c_int;
-                        self.v90_in_data = m.is_v90();
+                        self.v90_in_data = m.is_v90() || m.is_k56();
                         if !self.physical_connected {
                             self.physical_connected = true;
                             self.v90_now = m.samples();
@@ -4148,7 +4239,18 @@ fn start_error_control(&mut self) {
         let src: &[u8] = if self.physical_connected {
             // The V.90 wrapper also carries negotiated V.34 fallback. The
             // requested mode is not the modulation actually on the line.
-            if matches!(&self.stage, Stage::V90(m) if m.is_v90()) {
+            if matches!(&self.stage, Stage::V90(m) if m.is_k56()) {
+                match self.ec.as_ref() {
+                    Some(ec) if ec.is_connected() => match ec.compression_name() {
+                        Some("V.42bis") => b"K56flex data / V.42 / V.42bis",
+                        Some("V.44") => b"K56flex data / V.42 / V.44",
+                        _ => b"K56flex data / V.42",
+                    },
+                    Some(ec) if ec.phase() == EcPhase::Transparent => b"K56flex data / transparent",
+                    Some(_) => b"V.42 negotiating",
+                    None => b"K56flex data",
+                }
+            } else if matches!(&self.stage, Stage::V90(m) if m.is_v90()) {
                 if !v90_error_control() {
                     return self.phase_from_stage();
                 }
@@ -4739,7 +4841,7 @@ pub extern "C" fn bm_service(a: *mut Answerer) {
     let line = match &a.stage {
         Stage::V32(_) => TxLine::V32,
         Stage::V34(_) => TxLine::V34,
-        Stage::V90(m) if !m.is_v90() => TxLine::V34,
+        Stage::V90(m) if !m.is_v90() && !m.is_k56() => TxLine::V34,
         Stage::V90(_) => TxLine::V90,
         _ => TxLine::Other,
     };
@@ -4833,7 +4935,7 @@ pub extern "C" fn bm_service(a: *mut Answerer) {
         }
     }
 
-    let physical_data=a.v34_carrier_up() || matches!(&a.stage,Stage::V90(m) if m.is_v90() && matches!(m.status(),v90::startup::Status::Connected{..}));
+    let physical_data=a.v34_carrier_up() || matches!(&a.stage,Stage::V90(m) if (m.is_v90() || m.is_k56()) && matches!(m.status(),v90::startup::Status::Connected{..}));
     if physical_data != a.link_data_active {
         a.link_data_active=physical_data;
         eprintln!("  link: physical data {} at {:.3} s, {} bits queued down", if physical_data {"up"} else {"down"}, a.samples as f64/8000.0, pending);
@@ -7928,6 +8030,153 @@ mod recorded_training_checks {
             if found>best {best=found;println!("MP alignment {start}: {found} valid, {ack} acknowledged");}
         }
         assert!(best>0,"recorded outgoing MP could not be decoded using the preceding CPt/data parameters");
+    }
+}
+
+#[cfg(test)]
+mod k56_capture_replay {
+    use super::*;
+
+    /// One channel of an 8 kHz 16-bit stereo capture, as f64 in [-1, 1].
+    fn channel(path: &str, want: u8) -> Vec<f64> {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let mut p = 12usize;
+        let mut chans = 0u16;
+        let mut data = None;
+        while p + 8 <= bytes.len() {
+            let size = u32::from_le_bytes(bytes[p + 4..p + 8].try_into().unwrap()) as usize;
+            let body = p + 8;
+            match &bytes[p..p + 4] {
+                b"fmt " => chans = u16::from_le_bytes(bytes[body + 2..body + 4].try_into().unwrap()),
+                b"data" => data = Some((body, size)),
+                _ => {}
+            }
+            p = body + size + (size & 1);
+        }
+        let (at, size) = data.expect("no data chunk");
+        let n = size / 2 / chans as usize;
+        (0..n)
+            .map(|i| {
+                let s = (i * chans as usize + want as usize) * 2;
+                i16::from_le_bytes(bytes[at + s..at + s + 2].try_into().unwrap()) as f64 / 32768.0
+            })
+            .collect()
+    }
+
+    fn name(a: &Answerer) -> String {
+        match &a.stage {
+            Stage::V8(m) => format!("V8 {:?}", m.status()),
+            Stage::V34(m) => format!("V34 {}", m.phase()),
+            Stage::V32(m) => format!("V32 {}", m.phase()),
+            Stage::V23(m) => format!("V23 {}", m.phase()),
+            Stage::Hst(m) => format!("HST {}", m.phase()),
+            Stage::V90(m) => format!("V90 {} k56={}", m.phase(), m.is_k56()),
+            Stage::Done => "Done".to_string(),
+        }
+    }
+
+    /// The recorded K56flex call, replayed through the whole answerer.
+    ///
+    /// The caller's CM and the CJ that hands over both arrive while this end
+    /// is sending JM, so the answerer hears them over its own transmit; the
+    /// canceller sits in that path. Channel 0 is the line the server heard,
+    /// channel 1 its own transmit, so the two ends' levels can be compared.
+    #[test]
+    #[ignore = "requires V90_CAPTURE for the recorded K56flex call"]
+    fn recorded_k56_call_leaves_v8() {
+        let path = std::env::var("V90_CAPTURE").unwrap();
+        let line = channel(&path, 0);
+        let tx = channel(&path, 1);
+        let end = bm_create_v90(1, None, std::ptr::null_mut(), None, std::ptr::null_mut());
+        let mut left_v8 = false;
+        for (i, s) in line.iter().enumerate() {
+            let before = unsafe { &*end };
+            let stage = name(before);
+            let delay = before.echo.delay;
+            let peak = before.echo.peak;
+            bm_step(end, (*s * 32767.0) as c_int);
+            let now = name(unsafe { &*end });
+            if now != stage {
+                eprintln!(
+                    "{:8.3} s  {} -> {}   echo delay={} peak={:.2} tx_rms={:.4}",
+                    i as f64 / 8000.0,
+                    stage,
+                    now,
+                    delay,
+                    peak,
+                    rms(&tx[i.min(tx.len() - 1)..(i + 512).min(tx.len())])
+                );
+                left_v8 |= !matches!(&unsafe { &*end }.stage, Stage::V8(_));
+            }
+        }
+        let a = unsafe { &*end };
+        eprintln!("end: {}  echo delay={} peak={:.2}", name(a), a.echo.delay, a.echo.peak);
+        assert!(
+            left_v8,
+            "the call ended with the answerer still in V.8 signalling: the \
+             caller's CJ did not finish the handover"
+        );
+        bm_destroy(end);
+    }
+
+    /// How long the recorded call took to get through V.42 detection, and how
+    /// many frames it damaged on the way.
+    ///
+    /// A call whose canceller locked a delay it could not have found takes
+    /// seconds here and damages hundreds of frames; one without it gets from
+    /// physical data to LAPM in a fraction of a second and damages nothing.
+    /// Which of the two a capture is tells you whether the canceller is the
+    /// thing standing between the caller and a connected link.
+    #[test]
+    #[ignore = "requires V90_CAPTURE for the recorded call"]
+    fn error_control_on_a_recorded_call() {
+        let path = std::env::var("V90_CAPTURE").unwrap();
+        let line = channel(&path, 0);
+        let end = bm_create_v90(1, None, std::ptr::null_mut(), None, std::ptr::null_mut());
+        let mut data_at: Option<f64> = None;
+        let mut lapm_at: Option<f64> = None;
+        let mut seen = String::new();
+        let mut peak_damaged = 0u64;
+        for (i, s) in line.iter().enumerate() {
+            bm_step(end, (*s * 32767.0) as c_int);
+            let t = i as f64 / 8000.0;
+            let a = unsafe { &*end };
+            let now = name(a);
+            let damaged = bm_damaged_frames(end);
+            let lapm = bm_error_control(end) != 0;
+            peak_damaged = peak_damaged.max(damaged);
+            if data_at.is_none() && now.contains("k56=true") {
+                data_at = Some(t);
+            }
+            if lapm_at.is_none() && lapm {
+                lapm_at = Some(t);
+            }
+            let key = format!("{now}|{damaged}|{lapm}|{}", a.echo.delay);
+            if key != seen {
+                seen = key;
+                eprintln!("{t:8.3} s  {now}  echo delay={} peak={:.2}  damaged={damaged} lapm={lapm}",
+                    a.echo.delay, a.echo.peak);
+            }
+        }
+        let a = unsafe { &*end };
+        match (data_at, lapm_at) {
+            (Some(d), Some(l)) => eprintln!(
+                "RESULT physical data at {d:.3} s, LAPM at {l:.3} s, {:.3} s of error \
+                 control, {peak_damaged} damaged frames, echo delay={} peak={:.2}",
+                l - d,
+                a.echo.delay,
+                a.echo.peak
+            ),
+            (Some(d), None) => eprintln!(
+                "RESULT physical data at {d:.3} s, LAPM never came, {peak_damaged} damaged \
+                 frames, echo delay={} peak={:.2}",
+                a.echo.delay, a.echo.peak
+            ),
+            _ => eprintln!("RESULT never reached physical data, {peak_damaged} damaged frames"),
+        }
+        bm_destroy(end);
     }
 }
 

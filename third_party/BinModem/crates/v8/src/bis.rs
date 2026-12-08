@@ -417,6 +417,9 @@ pub struct Identification {
     /// Bit 4: an MS that is accepted is to be answered with ACK(1) before the
     /// answer tone, and not by the answer tone alone (9.7).
     pub ack1: bool,
+    /// Bit 7: a non-standard information field follows the standard one
+    /// (8.5).
+    pub non_standard: bool,
     /// Table 5-2 bit 1 and Table 5-3: the network this end is on. None is an
     /// analogue telephone line (Table 5-2's note).
     pub network: Option<Network>,
@@ -439,6 +442,7 @@ impl Identification {
         tree.set_npar1_bit(1, 2, self.short_v8);
         tree.set_npar1_bit(1, 3, self.more);
         tree.set_npar1_bit(1, 4, self.ack1);
+        tree.set_npar1_bit(1, 7, self.non_standard);
         if let Some(n) = self.network {
             let octet = u8::from(n.cellular) | u8::from(n.isdn) << 1 | u8::from(n.digital) << 2;
             tree.set_par2(1, 1, Some(Par2::flat(&[octet])));
@@ -452,6 +456,7 @@ impl Identification {
             short_v8: tree.npar1_bit(1, 2),
             more: tree.npar1_bit(1, 3),
             ack1: tree.npar1_bit(1, 4),
+            non_standard: tree.npar1_bit(1, 7),
             network: tree.par2(1, 1).map(|p| {
                 let o = p.npar2.first().copied().unwrap_or(0);
                 Network { cellular: o & 1 != 0, isdn: o & 2 != 0, digital: o & 4 != 0 }
@@ -470,6 +475,9 @@ pub struct Data {
     pub v42: bool,
     pub v42bis: bool,
     pub v14: bool,
+    /// Bit 6: "Non-standard capabilities". What they are is in the
+    /// non-standard information field (8.4.2).
+    pub non_standard: bool,
     // Table 6-3b.
     pub v34: bool,
     pub v32bis: bool,
@@ -503,7 +511,7 @@ impl Data {
     fn octets(self) -> [u8; 4] {
         let bits = |list: [bool; 6]| list.iter().enumerate().fold(0u8, |o, (i, b)| o | u8::from(*b) << i);
         [
-            bits([self.transparent, self.v42, self.v42bis, self.v14, false, false]),
+            bits([self.transparent, self.v42, self.v42bis, self.v14, false, self.non_standard]),
             bits([false, false, false, false, self.v34, self.v32bis]),
             bits([self.v32, self.v22bis, self.v22, self.v21, self.v90_analogue, self.v90_digital]),
             bits([self.v91, self.v92_analogue, self.v92_digital, false, false, false]),
@@ -517,6 +525,7 @@ impl Data {
             v42: bit(0, 1),
             v42bis: bit(0, 2),
             v14: bit(0, 3),
+            non_standard: bit(0, 5),
             v34: bit(1, 4),
             v32bis: bit(1, 5),
             v32: bit(2, 0),
@@ -653,6 +662,10 @@ pub struct Message {
     pub identification: Tree,
     /// The standard information field (8.4). Empty in ACK and NAK.
     pub standard: Tree,
+    /// The non-standard information field as it is on the line (8.5):
+    /// blocks one after another, each with its length in front. Empty in
+    /// most messages.
+    pub non_standard: Vec<u8>,
     /// Whatever followed the first octet of a message that is not a tree:
     /// V.92's, or a reserved type's.
     pub raw: Vec<u8>,
@@ -662,7 +675,14 @@ impl Message {
     /// A message of `kind` with nothing in it, which for ACK and NAK is all
     /// there is.
     pub fn bare(kind: Kind) -> Self {
-        Self { kind, revision: REVISION, identification: Tree::default(), standard: Tree::default(), raw: Vec::new() }
+        Self {
+            kind,
+            revision: REVISION,
+            identification: Tree::default(),
+            standard: Tree::default(),
+            non_standard: Vec::new(),
+            raw: Vec::new(),
+        }
     }
 
     /// A CL, CLR or MS for a data station: `identification` for the
@@ -694,6 +714,7 @@ impl Message {
         if self.kind.has_parameters() {
             self.identification.encode(&mut out);
             self.standard.encode(&mut out);
+            out.extend_from_slice(&self.non_standard);
         } else {
             out.extend_from_slice(&self.raw);
         }
@@ -709,8 +730,12 @@ impl Message {
             let mut at = 1;
             message.identification = Tree::decode(octets, &mut at)?;
             message.standard = Tree::decode(octets, &mut at)?;
-            // What follows is the non-standard field, which this end has no
-            // use for and is not an error (8.5).
+            // What follows is the non-standard field, if the identification
+            // field says there is one (8.5). Kept as it came: whose a block
+            // is has to be known before anything in it means anything.
+            if message.identify().non_standard {
+                message.non_standard = octets[at..].to_vec();
+            }
         } else {
             message.raw = octets[1..].to_vec();
         }

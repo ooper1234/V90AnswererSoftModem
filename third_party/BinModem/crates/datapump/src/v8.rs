@@ -162,6 +162,11 @@ pub enum Status {
     Failed,
 }
 
+fn v8_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BM_V8_TRACE").is_some())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     /// The silence both ends open with.
@@ -260,6 +265,10 @@ pub struct Modem {
     quick_completed: bool,
     pcm_output: bool,
     bis: Option<crate::v8bis::Answerer>,
+    /// Whether the V.8 bis offer is K56flex's.
+    k56_bis: bool,
+    /// Whether V.8 bis selected K56flex: V.8 follows, then K56flex.
+    k56_agreed: bool,
     /// How long ANSam goes on unanswered: 8.2.2's five seconds, or a V.92
     /// modem-on-hold's T1 (9.10.2.1).
     ansam_for: f64,
@@ -311,6 +320,8 @@ impl Modem {
             quick_completed: false,
             pcm_output: false,
             bis: None,
+            k56_bis: false,
+            k56_agreed: false,
             ansam_for: timing::ANSAM,
         }
     }
@@ -423,6 +434,20 @@ impl Modem {
             self.menu.protocol==Protocol::Lapm,self.menu.pcm.is_some_and(|p|p.digital)));
         self
     }
+    /// V.8 bis offering K56flex: a caller which does not respond still
+    /// reaches ordinary V.8.
+    pub fn offering_k56_v8bis(mut self)->Self {
+        assert_eq!(self.role,Role::Answering);
+        self.k56_bis=true;
+        self.bis=Some(crate::v8bis::Answerer::offering_k56(self.fs,self.menu.modulations,
+            self.menu.protocol==Protocol::Lapm,self.menu.pcm.is_some_and(|p|p.digital)));
+        self
+    }
+    /// Whether V.8 bis selected K56flex, so that V.8 follows and then
+    /// K56flex.
+    pub fn k56_agreed(&self)->bool {self.k56_agreed}
+    /// Whether the V.8 bis offer is K56flex's.
+    pub fn k56_bis(&self)->bool {self.k56_bis}
     pub fn training_role(&self)->Role {self.role}
     pub fn set_quick_connect_round_trip(&mut self, seconds:f64) {
         if let Some(q)=self.quick_connect.as_mut() {q.set_round_trip(seconds);}
@@ -485,6 +510,16 @@ impl Modem {
         self.far_menu
     }
 
+    /// The joint menu of 7.4, once there is one: what the two ends have in
+    /// common, whichever end this is. The JM this end sent, or the one it
+    /// received.
+    pub fn joint_menu(&self) -> Option<Menu> {
+        match self.role {
+            Role::Calling => self.far_menu,
+            Role::Answering => self.sent_jm,
+        }
+    }
+
     /// One sample in, one sample out.
     pub fn step(&mut self, line: f64) -> f64 {
         self.step_with_handshake_input(line, line)
@@ -505,6 +540,22 @@ impl Modem {
                     next.menu=menu;
                     // The MS receiver becomes the answering modem, irrespective
                     // of which station originally placed the telephone call.
+                    if role==Role::Answering {
+                        next.quick_connect=self.quick_connect.take();
+                        next.quick_rx=self.quick_rx.take();
+                    }
+                    *self=next;
+                }
+                Output::StartK56(role)=> {
+                    let menu=self.menu;
+                    let mut next=Self::new(role,menu.function,menu.modulations,self.fs);
+                    next.menu=menu;
+                    // V.8 follows to select V.34, not a PCM mode: a JM that
+                    // selected V.90 would end K56flex (the facts, "Phase 2").
+                    next.menu.pcm=None;
+                    next.menu.access=None;
+                    next.k56_bis=true;
+                    next.k56_agreed=true;
                     if role==Role::Answering {
                         next.quick_connect=self.quick_connect.take();
                         next.quick_rx=self.quick_rx.take();
@@ -602,6 +653,15 @@ impl Modem {
 
     /// An octet came off the line.
     fn heard(&mut self, octet: u8) {
+        if v8_trace_on() {
+            eprintln!(
+                "v8-trace octet {:02x} cj {} state {:?}",
+                octet,
+                self.cj,
+                self.state
+            );
+        }
+
         // The synchronisation octet that ends one sequence begins the next
         // (clause 5), so this is the boundary: what the flag holds belongs to
         // the sequence ending here, and the one starting here begins clean.

@@ -61,6 +61,24 @@ ask_yes() {
     done
 }
 
+# The two 56k protocols are alternatives: both are offered to the same
+# callers, and the answerer answers K56flex before x2, so with both on an x2
+# caller is answered as V.34 instead of x2. Ask which one to answer when the
+# two are both asked for.
+pick_one_56k() {
+    [ "$X2" = y ] && [ "$K56" = y ] || return 0
+    warn "x2 and K56flex are both on, and both answer 56k callers."
+    warn "The answerer takes K56flex first, so x2 callers would get V.34."
+    while true; do
+        ask PICK "Which one should this server answer -- x2 or K56flex?" ""
+        case ${PICK:-} in
+            [Xx]2) X2=y; K56=n; return 0 ;;
+            [Kk]56[Ff]lex|[Kk]56) X2=n; K56=y; return 0 ;;
+            *) warn "Type x2 or K56flex." ;;
+        esac
+    done
+}
+
 # ask_choice VAR "Question" default letters...: one of the letters shown
 ask_choice() {
     local var=$1 q=$2 def=$3 _choice l; shift 3
@@ -361,23 +379,29 @@ questions() {
     if [ "$MODEM" = y ]; then
         echo; section "Modem modes"
         info "V.90, V.34, V.32bis, V.22bis, V.23, Bell 103, V.21 and HST are always on."
-        X2=${X2:-y}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
+        X2=${X2:-y}; K56=${K56:-n}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
         onoff() { [ "$1" = y ] && echo on || echo off; }
-        info "Now: x2 $(onoff "$X2"), V.92 PCM upstream $(onoff "$PCM_UP"), Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")."
+        info "Now: x2 $(onoff "$X2"), K56flex $(onoff "$K56"), V.92 PCM upstream $(onoff "$PCM_UP"), Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")."
         local same=n
-        [ "$X2$PCM_UP$QC$V8BIS" = yyyn ] && same=y
+        [ "$X2$K56$PCM_UP$QC$V8BIS" = ynyyn ] && same=y
         [ "$same" = y ] && info "(These are the recommended settings.)"
         ask_yes keep "Keep these?" y
         if [ "$keep" = n ]; then
             ask_yes X2 "U.S. Robotics x2 (56k; needs a u-law line)" "$X2"
+            info "K56flex is the other 56k: Rockwell and Lucent modems and their"
+            info "compatibles. It is chosen by V.8bis, and is answered before x2."
+            ask_yes K56 "K56flex (56k; experimental)" "$K56"
+            pick_one_56k
             ask_yes PCM_UP "V.92 PCM upstream (faster uploads; experimental)" "$PCM_UP"
             ask_yes QC "V.92 Quick Connect (faster reconnects)" "$QC"
             info "V.8bis is another way for modems to start a call. Callers connect without it;"
             info "turning it on is experimental and has not been tested on live calls."
             ask_yes V8BIS "V.8bis answering (experimental)" "$V8BIS"
+        else
+            pick_one_56k
         fi
     else
-        X2=${X2:-y}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
+        X2=${X2:-y}; K56=${K56:-n}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
     fi
 
     if [ "$MODEM" = y ]; then
@@ -417,7 +441,7 @@ summary() {
     [ "$USE_ATA" = y ] && info "ATA account         $ATA_USER, modem dials $MODEM_NUMBER"
     [ "$USE_TRUNK" = y ] && info "SIP provider        $TRUNK_USER @ $TRUNK_HOST (register: $TRUNK_REGISTER, encrypted audio: $TRUNK_SRTP)"
     info "Ports               SIP $SIP_PORT/udp, RTP $RTP_START-$RTP_END/udp"
-    if [ "$MODEM" = y ]; then info "Modes               x2 $X2, V.92 PCM upstream $PCM_UP, Quick Connect $QC, V.8bis $V8BIS"; fi
+    if [ "$MODEM" = y ]; then info "Modes               x2 $X2, K56flex $K56, V.92 PCM upstream $PCM_UP, Quick Connect $QC, V.8bis $V8BIS"; fi
     if [ "$MODEM" = y ]; then
         if [ "$PPP_LOGIN" = y ]; then info "Dial-up login       username $PPP_USER (password set)"
         else info "Dial-up login       none (any caller connects)"; fi
@@ -440,7 +464,7 @@ write_configs() {
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
-                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID \
+                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID \
                  PPP_LOGIN PPP_USER PPP_PASSWORD; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
@@ -473,6 +497,9 @@ V92_QC_ANSWER=$(yes1 "$QC")
 V92_QC_V8BIS=$(yes1 "$V8BIS")
 V92_QC_DELAY_COMPENSATION=1
 V90_X2=$(yes1 "$X2")
+# K56flex: the other 56k, chosen by V.8bis. The answerer answers it before
+# x2, so the two are alternatives rather than settings to combine.
+V90_K56=$(yes1 "$K56")
 V92_PCM_UPSTREAM=$(yes1 "$PCM_UP")
 V92_PCM_ECHO=$(yes1 "$PCM_UP")
 # A fax's V.8 call menu is left unanswered and handed to the fax answerer.
@@ -743,7 +770,7 @@ load_settings() {
         case ${TRUNK_HOST:-} in *signalwire*) TRUNK_SRTP=y ;; *) TRUNK_SRTP=n ;; esac
     fi
     : "${PUBLIC_IP:=}" "${TRUNK_PROVIDER:=}" "${TRUNK_REGISTER:=y}"
-    : "${X2:=y}" "${PCM_UP:=y}" "${QC:=y}" "${V8BIS:=n}" "${FAX_ID:=SoftFax}"
+    : "${X2:=y}" "${K56:=n}" "${PCM_UP:=y}" "${QC:=y}" "${V8BIS:=n}" "${FAX_ID:=SoftFax}"
     : "${PPP_LOGIN:=n}" "${PPP_USER:=}" "${PPP_PASSWORD:=}"
     if [ -z "${LINE_MODE:-}" ]; then   # settings from before the line modes
         if [ -f "$SETTINGS" ] && [ "${FAX:-n}" != y ]; then LINE_MODE=modem; else LINE_MODE=both; fi

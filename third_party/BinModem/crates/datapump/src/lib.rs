@@ -5,6 +5,7 @@
 //! accepts a block and re-acquires from scratch.
 
 pub mod hst;
+pub mod k56;
 pub mod bell103;
 pub mod prof;
 pub mod framing;

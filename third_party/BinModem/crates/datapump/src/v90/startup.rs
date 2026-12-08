@@ -17,11 +17,17 @@ use crate::v34::startup as v34;
 
 use super::ucode::Law;
 use super::{analogue, digital};
+use crate::k56;
 use crate::x2;
 
 /// Retrains in a row a failed V.90 start-up gets before the analogue modem
 /// asks for V.34 instead.
 const V90_RETRAINS: u32 = 2;
+
+/// K56flex retrains in a row before the call ends, and the seconds of data
+/// mode that forget them (D-Modem's server ends the call after 4).
+const K56_RETRAINS: u32 = 3;
+const K56_FORGET: f64 = 2.0;
 
 /// Failed V.92 PCM upstream start-ups in one call before it stops being
 /// offered; `V92_PCM_ATTEMPTS` in the environment overrides.
@@ -376,6 +382,20 @@ pub struct Digital {
     x2: Option<x2::server::Modem>,
     /// Whether this server answers as x2's, not as V.90's.
     offers_x2: bool,
+    /// K56flex, when V.8 bis agreed it and phase 2's INFO1a said so (see
+    /// [`Self::k56`]). At most one of this, `x2` and `v90` is built.
+    k56: Option<k56::server::Modem>,
+    /// Whether V.8 bis agreed K56flex, so that phase 2 offers it.
+    offers_k56: bool,
+    /// K56flex retrains the client asked for in a row, and in all, and
+    /// samples of data mode since the last.
+    k56_retrains: u32,
+    k56_total_retrains: u32,
+    k56_data: u64,
+    /// Renegotiations in K56flex data modes a retrain has since replaced.
+    k56_renegotiations: u32,
+    /// Whether K56flex retrained too many times in a row: the call is over.
+    k56_failed: bool,
 }
 
 impl Digital {
@@ -458,6 +478,13 @@ impl Digital {
             connected_once: false,
             x2: None,
             offers_x2: false,
+            k56: None,
+            offers_k56: false,
+            k56_retrains: 0,
+            k56_total_retrains: 0,
+            k56_data: 0,
+            k56_renegotiations: 0,
+            k56_failed: false,
         }
     }
 
@@ -472,6 +499,35 @@ impl Digital {
             .with_training_rate(16_000.0);
         server.offers_x2 = true;
         server
+    }
+
+    /// The server after V.8 bis agreed K56flex: V.34's answer modem whose
+    /// INFO1a says K56flex when the client's INFO1c accepts it, and V.34 if
+    /// it does not. K56flex is mu-law only.
+    pub fn k56(lead_in: f64) -> Self {
+        let mut server = Self::new(super::server::ours());
+        server.v34 = v34::Modem::with_phase2(
+            phase2::Modem::answering_k56(digital::FS, lead_in),
+            digital::FS,
+        )
+        .with_training_rate(16_000.0);
+        server.offers_k56 = true;
+        server
+    }
+
+    /// Whether K56flex is on offer.
+    pub fn offers_k56(&self) -> bool {
+        self.offers_k56
+    }
+
+    /// K56flex's server, once the call is K56flex's.
+    pub fn k56_server(&self) -> Option<&k56::server::Modem> {
+        self.k56.as_ref()
+    }
+
+    /// Whether K56flex is what the call came to.
+    pub fn is_k56(&self) -> bool {
+        self.k56.is_some()
     }
 
     /// Whether x2 is on offer.
@@ -497,7 +553,9 @@ impl Digital {
 
     /// Lines for the transcript not yet taken (see [`Self::take_notes`]).
     pub fn take_notes(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.notes)
+        let mut notes = std::mem::take(&mut self.notes);
+        notes.extend(self.k56.as_mut().map(k56::server::Modem::take_notes).unwrap_or_default());
+        notes
     }
 
     /// Go about phase 3 this way.
@@ -528,6 +586,9 @@ impl Digital {
         if let Some(m) = self.x2.as_ref() {
             return matches!(m.status(), x2::server::Status::Connected { .. });
         }
+        if let Some(m) = self.k56.as_ref() {
+            return matches!(m.status(), k56::server::Status::Connected { .. });
+        }
         match self.v90.as_ref() {
             Some(m) => matches!(m.status(), digital::Status::Connected { .. }),
             None => self.v34.accepts_bits(),
@@ -539,6 +600,12 @@ impl Digital {
         if let Some(m) = self.x2.as_ref() {
             return !matches!(m.status(), x2::server::Status::Failed(_));
         }
+        if self.k56_failed {
+            return false;
+        }
+        if let Some(m) = self.k56.as_ref() {
+            return !matches!(m.status(), k56::server::Status::Failed(_));
+        }
         match self.v90.as_ref() {
             Some(m) => m.carrier(),
             None => self.v34.carrier(),
@@ -547,19 +614,24 @@ impl Digital {
 
     /// Full retrains since the call began.
     pub fn retrains(&self) -> u32 {
-        self.v34.retrains()
+        self.v34.retrains() + self.k56_total_retrains
     }
 
     /// Rate renegotiations and cleardowns since the call began, V.90's and
     /// V.34's.
     pub fn renegotiations(&self) -> u32 {
         self.x2.as_ref().map_or(0, x2::server::Modem::rate_changes)
+            + self.k56_renegotiations
+            + self.k56.as_ref().map_or(0, k56::server::Modem::renegotiations)
             + self.renegotiations + self.v90.as_ref().map_or(0, digital::Modem::renegotiations) + self.v34.renegotiations()
     }
 
     /// The analogue modem's last upstream symbol, for a scope.
     pub fn constellation_point(&self) -> Option<(f64, f64)> {
         if let Some(m) = self.x2.as_ref() {
+            return m.last_point();
+        }
+        if let Some(m) = self.k56.as_ref() {
             return m.last_point();
         }
         match self.v90.as_ref() {
@@ -574,6 +646,9 @@ impl Digital {
         if let Some(m) = self.x2.as_ref() {
             return Some(m.upstream_peak());
         }
+        if let Some(m) = self.k56.as_ref() {
+            return Some(m.upstream_peak());
+        }
         match self.v90.as_ref() {
             Some(m) => Some(m.upstream_peak()),
             None => self.v34.constellation_peak(),
@@ -583,6 +658,9 @@ impl Digital {
     /// Points the upstream is read against.
     pub fn constellation_size(&self) -> Option<usize> {
         if let Some(m) = self.x2.as_ref() {
+            return Some(m.upstream_points());
+        }
+        if let Some(m) = self.k56.as_ref() {
             return Some(m.upstream_points());
         }
         match self.v90.as_ref() {
@@ -604,6 +682,20 @@ impl Digital {
                 // The client's rate change, with the call up.
                 x2::server::Status::Running if self.connected_once => Status::Retraining,
                 x2::server::Status::Running => Status::Running,
+            };
+        }
+        if self.k56_failed {
+            return Status::Failed("K56flex retrained too many times in a row");
+        }
+        if let Some(m) = self.k56.as_ref() {
+            return match m.status() {
+                k56::server::Status::Connected { downstream, upstream } => {
+                    Status::Connected { transmit: downstream, receive: upstream }
+                }
+                k56::server::Status::Failed(why) => Status::Failed(why),
+                // A renegotiation, with the call up.
+                k56::server::Status::Running if self.connected_once => Status::Retraining,
+                k56::server::Status::Running => Status::Running,
             };
         }
         match self.v90.as_ref().map(digital::Modem::status) {
@@ -632,17 +724,21 @@ impl Digital {
     /// What a V.92 modem-on-hold exchange (9.10) in a retrain settled, once
     /// it has: the call goes on hold, back to phase 1, or ends.
     pub fn held(&self) -> Option<crate::v92::Held> {
-        if self.v90.is_some() || self.x2.is_some() { None } else { self.v34.phase2().held() }
+        if self.v90.is_some() || self.x2.is_some() || self.k56.is_some() { None } else { self.v34.phase2().held() }
     }
 
     pub fn phase(&self) -> &'static str {
         if let Some(m) = self.x2.as_ref() {
             return m.phase();
         }
+        if let Some(m) = self.k56.as_ref() {
+            return m.phase();
+        }
         match self.v90.as_ref() {
             Some(m) => m.phase(),
             None if self.v34.training().is_none() && self.v34.phase2().holding() => "V.92 modem-on-hold",
             None if self.v34.training().is_none() && self.offers_x2 => "V.34 phase 2 (x2 on offer)",
+            None if self.v34.training().is_none() && self.offers_k56 => "V.34 phase 2 (K56flex on offer)",
             None if self.v34.training().is_none() => "V.90 phase 2",
             None => self.v34.phase(),
         }
@@ -650,6 +746,9 @@ impl Digital {
 
     pub fn take_bits(&mut self) -> Vec<bool> {
         if let Some(m) = self.x2.as_mut() {
+            return m.take_bits();
+        }
+        if let Some(m) = self.k56.as_mut() {
             return m.take_bits();
         }
         match self.v90.as_mut() {
@@ -663,6 +762,10 @@ impl Digital {
             m.send_bits(bits);
             return;
         }
+        if let Some(m) = self.k56.as_mut() {
+            m.send_bits(bits);
+            return;
+        }
         match self.v90.as_mut() {
             Some(m) => m.send_bits(bits),
             None => self.v34.send_bits(bits),
@@ -671,6 +774,9 @@ impl Digital {
 
     pub fn pending_bits(&self) -> usize {
         if let Some(m) = self.x2.as_ref() {
+            return m.pending_bits();
+        }
+        if let Some(m) = self.k56.as_ref() {
             return m.pending_bits();
         }
         match self.v90.as_ref() {
@@ -792,6 +898,37 @@ impl Digital {
             }
             return out;
         }
+        if self.k56_failed {
+            return 0.0;
+        }
+        if let Some(m) = self.k56.as_mut() {
+            // Octets, at their own level.
+            let out = m.step(input);
+            if matches!(m.status(), k56::server::Status::Connected { .. }) {
+                self.connected_once = true;
+                self.k56_data += 1;
+                // Two seconds of data forget the retrains before.
+                if self.k56_data as f64 > K56_FORGET * digital::FS {
+                    self.k56_retrains = 0;
+                }
+            }
+            if m.take_retrain() {
+                // V.34 11.5: phase 2 again, and the whole training after it.
+                self.notes.extend(m.take_notes());
+                self.k56_renegotiations += m.renegotiations();
+                self.k56 = None;
+                self.k56_retrains += 1;
+                self.k56_total_retrains += 1;
+                self.k56_data = 0;
+                if self.k56_retrains > K56_RETRAINS {
+                    self.notes.push("K56flex: too many retrains in a row".to_owned());
+                    self.k56_failed = true;
+                } else {
+                    self.v34.restart_phase2();
+                }
+            }
+            return out;
+        }
         if let Some(m) = self.v90.as_mut() {
             let out = m.step(input);
             self.notes.extend(m.take_trace());
@@ -871,6 +1008,20 @@ impl Digital {
             self.connected_once = true;
         }
         let p2 = self.v34.phase2();
+        // K56flex's INFO1a gone: phase 3 on is K56flex's.
+        if p2.status() == phase2::Status::Done
+            && p2.k56_flagged()
+            && let Some(info1a) = p2.info1a()
+        {
+            let settings = k56::server::Settings {
+                band: crate::v34::qam::Band::new(info1a.call_to_answer, info1a.probed.high_carrier),
+                top: k56::server::TOP,
+                top_upstream: 14,
+            };
+            self.notes.push("K56flex: INFO1a said K56flex; the K56flex training follows".to_owned());
+            self.k56 = Some(k56::server::Modem::new(settings));
+            return 0.0;
+        }
         // An x2 client's marker in place of its L2: phase 3 on is x2's.
         if p2.status() == phase2::Status::Done
             && let Some(marker) = p2.x2_marker()

@@ -81,6 +81,12 @@ impl Line {
         }
     }
 
+    /// From the end of V.8, as V.34's answer modem after V.8 bis agreed
+    /// K56flex (see [`Digital::k56`]).
+    pub fn k56(fs: f64, lead_in: f64) -> Self {
+        Self { modem: Digital::k56(lead_in), ..Self::new(fs, ours()) }
+    }
+
     pub fn modem(&self) -> &Digital {
         &self.modem
     }

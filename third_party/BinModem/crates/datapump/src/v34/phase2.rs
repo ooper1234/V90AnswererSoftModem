@@ -99,6 +99,10 @@ pub enum Status {
 /// after.
 const X2_MARKER_WAIT: f64 = 0.800;
 
+/// INFO1's frequency offset field when it says K56flex: 1, one step of
+/// 0.02 Hz (libv90modem's `docs/history/k56-facts.md`, "Phase 2").
+pub const K56_OFFSET: f64 = 0.02;
+
 const TURN: f64 = 0.040;
 
 /// A tone goes on "for another 10 ms after the phase reversal".
@@ -338,6 +342,9 @@ pub struct Modem {
     /// Reversals detected before this sample are not tone reversals but the
     /// tail of an INFO sequence, which is DPSK and full of them.
     ignore_reversals_until: u64,
+    /// V.8's handover silence belongs to the transmitter: the receiver is
+    /// listening, but nothing is sent until it ends.
+    silent_until: u64,
     analyzer: Analyzer,
     /// The stretch of L2 being read.
     read_from: u64,
@@ -388,6 +395,13 @@ pub struct Modem {
     x2_marker: Option<X2Marker>,
     /// The last sample a marker is taken at: 800 ms after this end's L1.
     x2_until: Option<u64>,
+    /// Whether this answering modem offers K56flex, which V.8 bis agreed.
+    k56: bool,
+    /// Whether the client's INFO1c accepted K56flex and our INFO1a said so.
+    k56_flagged: bool,
+    /// A call modem whose INFO1c says it takes K56flex: a K56flex client
+    /// after V.8 bis agreed it.
+    k56_client: bool,
 }
 
 /// The held end's half of 9.10.
@@ -432,6 +446,7 @@ impl Modem {
             reversals: ReversalDetector::new(far_tone, REVERSAL_BANDWIDTH, AUDIBLE, fs),
             presence: Presence::new(far_tone, fs),
             ignore_reversals_until: 0,
+            silent_until: 0,
             analyzer: Analyzer::new(fs),
             read_from: u64::MAX,
             read_until: u64::MAX,
@@ -461,6 +476,9 @@ impl Modem {
             x2: false,
             x2_marker: None,
             x2_until: None,
+            k56: false,
+            k56_flagged: false,
+            k56_client: false,
         }
     }
 
@@ -501,6 +519,36 @@ impl Modem {
         let bits = modem.info0_bits();
         modem.tx.send(&bits);
         modem
+    }
+
+    /// The answering modem's phase 2 after V.8 bis agreed K56flex: V.34's,
+    /// with INFO1a's frequency offset field saying K56flex when the client's
+    /// INFO1c accepts it (libv90modem's `docs/history/k56-facts.md`,
+    /// "Phase 2"). The client's upstream is at 3200 baud, since its codec
+    /// runs at 9600 Hz.
+    pub fn answering_k56(fs: f64, lead_in: f64) -> Self {
+        let mut modem = Self::blank(Role::Answer, fs);
+        modem.silent_until = (lead_in * fs).round() as u64;
+        modem.k56 = true;
+        modem.stage = Stage::AnswerInfo0;
+        modem.speaking = Speaking::Carrier;
+        let bits = modem.info0_bits();
+        modem.tx.send(&bits);
+        modem
+    }
+
+    /// The call modem's phase 2 after V.8 bis agreed K56flex: INFO1c's
+    /// frequency offset field says this end takes K56flex.
+    pub fn calling_k56(fs: f64) -> Self {
+        let mut modem = Self::new(Role::Call, fs);
+        modem.k56_client = true;
+        modem
+    }
+
+    /// Whether phase 2 ended with INFO1a saying K56flex: the call is
+    /// K56flex's, and phase 3 is not V.34's.
+    pub fn k56_flagged(&self) -> bool {
+        self.k56_flagged
     }
 
     /// The x2 client's marker, when phase 2 ended on one: the call is x2's.
@@ -551,6 +599,8 @@ impl Modem {
         modem.pcm_declined = self.pcm_declined;
         modem.pcm_upstream_offer = self.pcm_upstream_offer;
         modem.v92 = self.v92;
+        modem.k56 = self.k56;
+        modem.k56_client = self.k56_client;
         if modem.v92_negotiated() && modem.role == Role::Call {
             modem.allow_hold();
         }
@@ -887,6 +937,11 @@ impl Modem {
         self.now += 1;
         let info = self.rx.feed(line);
         self.presence.feed(line);
+        // V.90 9.2.1.1.1: the digital modem listens through V.8's handover
+        // silence, but its transmitter stays quiet until it is over.
+        if self.now <= self.silent_until {
+            return 0.0;
+        }
         // A probing signal -- the far end's, or the echo of this end's own --
         // leaves the reversal detector sure the tone after it is far off
         // frequency, and it refuses that tone's reversal. Tone A reverses 50 ms
@@ -1055,8 +1110,33 @@ impl Modem {
                         self.info1a_pcm = Info1aPcm::from_bits(&bits);
                         bits
                     }
+                    _ if self.k56 && info1c.frequency_offset.is_some_and(|f| (f - K56_OFFSET).abs() < 0.001) => {
+                        let mut info1a = self.settle(&info1c);
+                        if info1c.probed[SymbolRate::S3200.index() as usize].max_rate > 0 {
+                            info1a.call_to_answer = SymbolRate::S3200;
+                            let far = self.far.unwrap_or_default();
+                            if let Some(reading) = self.reading.as_ref() {
+                                info1a.probed = reading.probed(SymbolRate::S3200, &far, false);
+                            }
+                        }
+                        info1a.frequency_offset = Some(K56_OFFSET);
+                        let bits = info1a.to_bits();
+                        self.info1a = Info1a::from_bits(&bits);
+                        self.k56_flagged = true;
+                        bits
+                    }
                     _ => {
-                        let bits = self.settle(&info1c).to_bits();
+                        let mut info1a = self.settle(&info1c);
+                        if self.k56 {
+                            // A field of 1 or 9 says K56flex to the client
+                            // (bits 0 and 1 of it "01"); a measured offset
+                            // that happens to look so goes one step over.
+                            info1a.frequency_offset = info1a.frequency_offset.map(|f| {
+                                let steps = (f / 0.02).round() as i32;
+                                if steps & 3 == 1 { f + 0.02 } else { f }
+                            });
+                        }
+                        let bits = info1a.to_bits();
                         // Kept as it went, which is to the field's own
                         // resolution.
                         self.info1a = Info1a::from_bits(&bits);
@@ -1290,13 +1370,18 @@ impl Modem {
                     if matches!(self.pcm, Some(Pcm::Digital(_))) {
                         high_carrier_upstream(&mut probed);
                     }
-                    let info1c = Info1c {
+                    let mut info1c = Info1c {
                         min_power_reduction: 0,
                         additional_power_reduction: 0,
                         md_length: 0,
                         probed,
                         frequency_offset: reading.and_then(|r| r.frequency_offset),
                     };
+                    // A K56flex client's word that it takes K56flex (the
+                    // facts' "Phase 2"): frequency offset field 1.
+                    if self.k56_client {
+                        info1c.frequency_offset = Some(K56_OFFSET);
+                    }
                     let bits = if self.v92 && self.far.is_some_and(|f| f.clock & 1 != 0) {
                         crate::v92::DigitalProbe {legacy:info1c,pcm_upstream:self.pcm_upstream_offer}.to_bits()
                     } else {info1c.to_bits()};
