@@ -38,7 +38,7 @@ mod receiver;
 pub mod startup;
 pub mod trellis;
 
-pub use receiver::Receiver;
+pub use receiver::{PREAMBLE_WINDOW, Preamble, Receiver};
 
 use dsp::{Nco, rrc_at};
 
@@ -582,8 +582,9 @@ pub struct Transmitter {
 /// then slices data against the figures expects it.
 fn data_lift(coded: Option<trellis::Coded>) -> f64 {
     match coded.map(|c| c.bits) {
-        // 14 400, Figure 2-1/V.32bis.
-        Some(6) => (41.0f64 / 40.0).sqrt(),
+        // 14 400, Figure 2-1/V.32bis. V.32terbo's 16 800 and 19 200 use the
+        // units of this figure, so they get the same lift.
+        Some(6..=8) => (41.0f64 / 40.0).sqrt(),
         // 12 000, Figure 2-2/V.32bis.
         Some(5) => (42.0f64 / 40.0).sqrt(),
         _ => 1.0,
@@ -705,6 +706,15 @@ impl Transmitter {
         }
     }
 
+    /// Start the scrambler again from all zeros.
+    ///
+    /// V.32bis 8: in a rate renegotiation "the initial state of the scrambler
+    /// shall be all zeros" for the rate signal. The start-up's rate signals
+    /// run on from TRN instead, so [`Self::set_signal`] does not do this.
+    pub fn restart_scrambler(&mut self) {
+        self.scrambler.reset();
+    }
+
     /// Symbols sent of the rate sequence now going out.
     pub fn rate_symbols(&self) -> u64 {
         self.rate_symbols
@@ -813,8 +823,8 @@ impl Transmitter {
     /// Between one byte from the terminal and the next there is nothing to
     /// send and the line carries ones, which is what 5.4 asks for: the far end
     /// stays trained on a signal that never stops.
-    fn next_group(&mut self) -> [bool; 6] {
-        let mut group = [false; 6];
+    fn next_group(&mut self) -> [bool; 8] {
+        let mut group = [false; 8];
         for slot in group.iter_mut().take(self.bits as usize) {
             let bit = if self.pending.is_empty() {
                 true

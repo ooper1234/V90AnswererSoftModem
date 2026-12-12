@@ -71,11 +71,17 @@ bm_answerer *bm_create_hst(int answer,
 /* Bell 103 / V.23: hand line bits up at the recovered bit clock rather than
    as re-framed characters, for a V.42 link (bm_ec_link) run on top. */
 void bm_set_raw_line_bits(bm_answerer *a, int on);
-/* Dedicated V.32 (max_rate=9600) or V.32bis (max_rate=14400), with V.25
+/* Dedicated V.32 (9600), V.32bis (14400) or V.32terbo (19200), with V.25
    answering tone, V.42 detection and negotiated V.42bis compression. */
 bm_answerer *bm_create_v32(int answer, int max_rate,
                          bm_get_bit_fn get_bit, void *get_ud,
                          bm_put_bit_fn put_bit, void *put_ud);
+
+/* For the no-V.8 fallback: turn a fresh V.32 answerer straight from its own
+   V.25 answer tone into AC, and give it V32_AC_PROBE_MS to hear an AA before
+   it hands the call back (BM_AGREED_OTHER, once the probe has run out).
+   Returns 0 and changes nothing when the probe is switched off. */
+int bm_v32_ac_probe(bm_answerer *a);
 
 /* One 8 kHz line sample in, the corresponding outgoing sample out (s16).
    Deterministic: exactly one out per in, after a few milliseconds of

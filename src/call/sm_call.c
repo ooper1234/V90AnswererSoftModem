@@ -19,6 +19,11 @@ static size_t dump_max(void)
 
 #ifdef SM_HAVE_BM
 #include "bm_answerer.h"
+
+/* What the no-V.8 fallback's V.32 probe offers: the whole ladder down from
+   terbo. A caller that answers AC names the rate it wants, so capping the
+   offer here would only cost such a caller its rate. */
+#define V32_PROBE_RATE 19200
 #endif
 
 #ifdef SM_HAVE_V34
@@ -773,9 +778,19 @@ static void bm_poll(sm_call_t *c, int n)
 #endif
         c->phase = SM_CALL_HANDSHAKE;
         if (st == BM_AGREED_OTHER) {
-            c->legacy_probe=1;c->legacy_elapsed=0;c->legacy_v22_seen=0;
-            sm_legacy_detect_init(&c->legacy_detector);
-            sm_log_message(&c->log, SM_LOG_FLOW, "legacy auto selection: V.22bis / Bell 103 / V.21 / HST, then V.23");
+            if (c->legacy_probe == 4) {
+                /* The V.32 AC probe heard no AA. V.22bis has already had its
+                   window, so carry on to Bell 103 rather than trying it again. */
+                c->legacy_probe=2;c->legacy_elapsed=0;c->tone_phase=0;
+                sm_legacy_detect_init(&c->legacy_detector);
+                sm_log_message(&c->log, SM_LOG_FLOW,
+                               "no AA to V.32 AC; probing Bell 103 with 2225 Hz mark");
+            } else {
+                c->legacy_probe=1;c->legacy_elapsed=0;c->legacy_v22_seen=0;
+                sm_legacy_detect_init(&c->legacy_detector);
+                sm_log_message(&c->log, SM_LOG_FLOW,
+                               "legacy auto selection: V.22bis / V.32bis / Bell 103 / V.21 / HST, then V.23");
+            }
         }
         {
             int delay = 0;
@@ -978,6 +993,19 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
             sm_deframer_init(&c->deframer);
             sm_log_message(&c->log, SM_LOG_FLOW, "legacy caller: qualified 980 Hz mark -> V.21 (300/300)");
         } else if (!c->legacy_v22_seen && c->legacy_probe==1 && c->legacy_elapsed>=5*SM_SAMPLE_RATE) {
+            /* A V.32bis caller that never answered ANSam waits for AC before
+               it sends AA, and no probe below sends AC. V.32 goes out here,
+               after V.22bis rather than before it: a caller that answers it
+               trains, and one that does not costs four seconds and moves on
+               to Bell 103. */
+            c->bm=bm_create_v32(1,V32_PROBE_RATE,call_get_bit,c,call_put_bit,c);
+            if (c->bm && bm_v32_ac_probe(c->bm)) {
+                c->legacy_probe=4;c->legacy_elapsed=0;
+                sm_log_message(&c->log, SM_LOG_FLOW,
+                               "no V.22bis response; probing V.32bis with AC");
+                return;
+            }
+            if (c->bm) { bm_destroy(c->bm); c->bm=NULL; }
             c->legacy_probe=2;c->legacy_elapsed=0;c->tone_phase=0;
             sm_log_message(&c->log, SM_LOG_FLOW, "no V.22bis response; probing Bell 103 with 2225 Hz mark");
         } else if (!c->legacy_v22_seen && c->legacy_probe==2 && c->legacy_elapsed>=3*SM_SAMPLE_RATE) {
@@ -991,7 +1019,10 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
             sm_deframer_init(&c->deframer);
             sm_log_message(&c->log, SM_LOG_FLOW, "no V.22bis/Bell 103/V.21 response; probing V.23 with 1300 Hz mark");
         }
-        if (c->legacy_probe>=2) {
+        /* Only the mark probes carry a tone of their own. Probe 4 is the
+           V.32 engine's, and the AC probe 4 replaces would have been silent
+           too; V.22bis runs on its own in probe 1. */
+        if (c->legacy_probe==2 || c->legacy_probe==3) {
             double hz=c->legacy_probe==2 ? 2225 : 1650;
             for (int k=0;k<n;k++) {
                 c->txbuf[k]=sm_sat16((float)(9000*sin(c->tone_phase)));

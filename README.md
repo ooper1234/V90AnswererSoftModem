@@ -31,6 +31,7 @@ line.
 | U.S. Robotics x2 | up to 56 000 / 33 600 | caller's x2 marker in V.34 phase 2; needs `V90_X2=1`, mu-law only | Experimental |
 | K56flex | 32 000–56 000 / V.34 upstream | V.8 bis selects it; needs `V90_K56=1` | Simulation-tested |
 | V.34 | up to 33 600 | V.8, or fallback from failed V.90 training | Live-tested |
+| V.32terbo | up to 19 200 | the caller's V.32bis rate signal, B13/B14 | Simulation-tested |
 | V.32bis / V.32 | 14 400 / 9 600 | V.8, or a legacy caller's AA tone | Live-tested |
 | V.22bis / V.22 | 2 400 / 1 200 | V.8, or the legacy probe | Live-tested |
 | V.23 | 1 200 / 75 (or reversed) | V.8, `--v23`, or last in the legacy probe | Connects; PPP untested |

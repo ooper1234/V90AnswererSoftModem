@@ -44,7 +44,7 @@ const SLACK: usize = 8;
 /// encoder reproduces the codewords (see [`Line`]).
 pub fn ours() -> Info0d {
     Info0d {
-        v34: Info0 { constellation_1664: true, ..Info0::default() },
+        v34: Info0 { constellation_1664: true, can_reduce_power: true, ..Info0::default() },
         nominal_power: 4,
         max_power: 23,
         power_at_codec: true,

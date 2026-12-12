@@ -76,9 +76,20 @@ const LINE_FS: f64 = 8_000.0;
 /// 0.4 s of steady AA during ANSam: a V.32 caller, not a V.8 one.
 const LEGACY_V32_EARLY_SAMPLES: u32 = 3_200;
 
-/// How long the no-V.8 fallback sends V.32's AC before trying the other
-/// legacy modes, in V.32 engine steps (ENGINE_FS): 4 s by default,
-/// V32_AC_PROBE_MS to change it, 0 to leave the probe out.
+/// The fastest rate a V.32 start-up offers: 19 200, the top of V.32terbo.
+///
+/// V.32terbo is AT&T's 1993 extension of V.32bis: no Recommendation, no V.8
+/// code, and no specification anyone published. It is reached the way V.32bis
+/// reaches it, through the rate signal, which carries 16 800 in B13 and
+/// 19 200 in B14 -- bits V.32bis reserves and a V.32bis modem ignores. Thus,
+/// offering them costs a V.32bis caller nothing at all, and a terbo caller
+/// gets the rate it asked for.
+const V32_TOP_RATE: u32 = 19_200;
+
+/// How long the no-V.8 fallback sends V.32's AC, in V.32 engine steps
+/// (ENGINE_FS): 4 s by default, V32_AC_PROBE_MS to change it, 0 to leave the
+/// probe out. It goes out once C's V.22bis window has closed without a
+/// response; see bm_v32_ac_probe.
 ///
 /// A V.32 caller that waits for AC before it sends AA (BinModem 5.10.0 does,
 /// as NIST's ACTS needs) never sends AA during ANSam, and the V.22bis, Bell
@@ -3384,8 +3395,8 @@ pub struct Answerer {
     /// ANSam has begun; tone before it is not a V.32 caller's AA.
     legacy_v32_after_ansam: bool,
     v32_logged_phase: String,
-    /// While the no-V.8 fallback's AC is out waiting for an AA: the V.32
-    /// engine steps left before it hands the call to the other legacy modes.
+    /// While the no-V.8 fallback's AC is out waiting for an AA: the samples
+    /// left before the engine hands the call to the next legacy mode.
     v32_probe_left: Option<u64>,
 }
 
@@ -3409,20 +3420,13 @@ impl Answerer {
         if self.role == v34::phase2::Role::Answer {
             if self.legacy_v32_tone_samples >= 214 {
                 // A sustained 1800 Hz AA identifies a legacy V.32 caller.
-                self.start_v32(14400);
-            } else if v32_ac_probe_samples() > 0 {
-                // Nothing heard yet: offer V.32 first. AC goes out, and a
-                // caller waiting for it answers with AA; see
-                // v32_ac_probe_samples for what happens otherwise.
-                self.start_v32(14400);
-                // ANSam was the answer tone: straight to AC.
-                if let Stage::V32(m) = &mut self.stage {
-                    m.after_answer_tone();
-                }
-                self.v32_probe_left = Some(v32_ac_probe_samples());
-                eprintln!("BinModem: no V.8: sending V.32 AC for {} ms before the other legacy modes",
-                          v32_ac_probe_samples() * 1000 / ENGINE_FS as u64);
+                self.start_v32(V32_TOP_RATE);
             } else {
+                // Nothing heard yet, and no AA to go on. V.22bis takes the
+                // call first: C's own window runs it, and when that window
+                // closes without a response C offers V.32 AC itself, through
+                // bm_v32_ac_probe. Sending AC from here instead would put
+                // the whole probe in front of every V.22bis caller.
                 self.status = BM_AGREED_OTHER;
                 self.stage = Stage::Done;
             }
@@ -3851,7 +3855,7 @@ fn start_error_control(&mut self) {
                     }
                     v8line::Status::Agreed(Modulation::V32bis) => {
                         self.lapm_declared = lapm;
-                        self.start_v32(14400);
+                        self.start_v32(V32_TOP_RATE);
                     }
                     v8line::Status::Agreed(Modulation::V23Duplex) => {
                         self.start_v23(false);
@@ -4098,7 +4102,7 @@ fn start_error_control(&mut self) {
                 }
                 v8line::Status::Agreed(Modulation::V32bis) => {
                     self.lapm_declared = m.lapm();
-                    self.start_v32(14400);
+                    self.start_v32(V32_TOP_RATE);
                     return out;
                 }
                 v8line::Status::Agreed(Modulation::V23Duplex) => {
@@ -4446,15 +4450,36 @@ pub extern "C" fn bm_set_raw_line_bits(a:*mut Answerer,on:c_int) {
     if let Stage::V23(m)=&mut a.stage {m.set_raw_bits(on!=0);}
 }
 
-/// Dedicated V.32 (9600 ceiling) or V.32bis (14400 ceiling), with V.42 detection.
+/// Dedicated V.32 (9600 ceiling), V.32bis (14400) or V.32terbo (19200), with
+/// V.42 detection.
 #[unsafe(no_mangle)]
 pub extern "C" fn bm_create_v32(answer: c_int, max_rate: c_int,
     get_bit: GetBitFn, get_ud: *mut c_void, put_bit: PutBitFn, put_ud: *mut c_void,
 ) -> *mut Answerer {
-    if max_rate != 9600 && max_rate != 14400 { return std::ptr::null_mut(); }
+    if max_rate != 9600 && max_rate != 14400 && max_rate != 19200 { return std::ptr::null_mut(); }
     let mut end = Answerer::new(answer != 0, false, false, get_bit, get_ud, put_bit, put_ud);
     end.start_v32(max_rate as u32);
     Box::into_raw(Box::new(end))
+}
+
+/// Put the answerer C just built for the no-V.8 fallback straight from its
+/// own V.25 answer tone into AC, and give it [`v32_ac_probe_samples`] to hear
+/// an AA before it hands the call back.
+///
+/// ANSam was the answer tone this call already used, so V.32's 3.3 s of its
+/// own would be waited out for nothing: a caller that means V.32 has had its
+/// wait. The countdown is what ends the probe, so a caller that does not
+/// answer is on to the next legacy mode on schedule. Returns 0, having
+/// changed nothing, when the probe is switched off or the answerer is not a
+/// V.32 one.
+#[unsafe(no_mangle)]
+pub extern "C" fn bm_v32_ac_probe(a: *mut Answerer) -> c_int {
+    let a = unsafe { &mut *a };
+    let left = v32_ac_probe_samples();
+    if left == 0 || !matches!(a.stage, Stage::V32(_)) { return 0; }
+    if let Stage::V32(m) = &mut a.stage { m.after_answer_tone(); }
+    a.v32_probe_left = Some(left);
+    1
 }
 
 /// One 8 kHz line sample in, the corresponding line sample out.
@@ -4639,7 +4664,7 @@ impl Answerer {
                 && self.legacy_v32_tone_samples >= LEGACY_V32_EARLY_SAMPLES
                 && matches!(&self.stage, Stage::V8(m) if m.phase() == "ANSam")
             {
-                self.start_v32(14400);
+                self.start_v32(V32_TOP_RATE);
             }
         }
         self.samples += 1;
@@ -7520,18 +7545,22 @@ mod ls_tests {
     fn unanswered_ansam_hands_v90_answerer_to_legacy_training() {
         let mut end = Answerer::new(true, true, true, None,
             std::ptr::null_mut(), None, std::ptr::null_mut());
-        // ANSam's 5 s, the hand-over, then the AC probe's 4 s with no AA.
+        // ANSam's 5 s, then the hand-over. No AC from here: V.22bis gets the
+        // call first and C offers V.32 once its window has closed.
         let mut probed = false;
+        let mut n = 0usize;
         // step_inner, as the daemon calls it: once V.32 starts it no longer
         // goes through the V.90 line path.
-        for _ in 0..(LINE_FS * 12.0) as usize {
+        while n < (LINE_FS * 12.0) as usize {
             end.step_inner(0);
+            n += 1;
             probed |= matches!(&end.stage, Stage::V32(m) if m.phase() == "AC");
             if end.status != BM_RUNNING { break; }
         }
-        assert!(probed, "no V.32 AC before the other legacy modes");
-        assert_eq!(end.status, BM_AGREED_OTHER);
+        assert_eq!(end.status, BM_AGREED_OTHER, "no hand-back after ANSam");
         assert!(matches!(end.stage, Stage::Done));
+        assert!(!probed, "the answerer probed V.32 itself; C's V.22bis goes first");
+        eprintln!("no V.8: handed to C {:.2} s in", n as f64 / LINE_FS);
     }
 
 
@@ -7552,15 +7581,28 @@ mod ls_tests {
 
     #[test]
     fn a_caller_that_waits_for_ac_gets_v32_after_ansam() {
-        // BinModem 5.10.0 with V.8 off: silent through ANSam, AA only once
-        // it hears AC. The fallback's AC must come, and AA must keep V.32.
+        // BinModem 5.10.0 with V.8 off: silent through ANSam, AA only once it
+        // hears AC. C's fallback offers V.32 once its V.22bis window has
+        // closed without a response, and AA must keep it.
         let mut end = Answerer::new(true, true, true, None,
             std::ptr::null_mut(), None, std::ptr::null_mut());
         let mut n = 0usize;
-        while !matches!(&end.stage, Stage::V32(m) if m.phase() == "AC") {
+        while end.status == BM_RUNNING && n < (LINE_FS * 12.0) as usize {
             end.step_inner(0);
             n += 1;
-            assert!(n < (LINE_FS * 8.0) as usize, "no V.32 AC after an unanswered ANSam");
+        }
+        assert_eq!(end.status, BM_AGREED_OTHER, "V.8 gave up without handing back");
+        drop(end);
+
+        // C's window has closed. It builds a V.32 answerer of its own; the
+        // answer tone is already behind us, so AC goes out at once.
+        let raw = bm_create_v32(1, 19200, None, std::ptr::null_mut(), None, std::ptr::null_mut());
+        assert!(!raw.is_null(), "bm_create_v32 refused 19200");
+        let end = unsafe { &mut *raw };
+        assert_eq!(bm_v32_ac_probe(raw), 1, "the AC probe was refused");
+        {
+            let Stage::V32(modem) = &end.stage else { panic!("not a V.32 answerer") };
+            assert_eq!(modem.phase(), "AC", "the answer tone was not turned into AC");
         }
         for i in 0..(LINE_FS * 2.0) as usize {
             let input = (8000.0 * (2.0 * std::f64::consts::PI * 1800.0 * i as f64 / LINE_FS).cos()) as c_int;
@@ -7569,7 +7611,29 @@ mod ls_tests {
         let Stage::V32(modem) = &end.stage else { panic!("the AA did not keep V.32") };
         assert_ne!(modem.phase(), "AC");
         assert_eq!(end.status, BM_RUNNING);
-        assert!(end.v32_probe_left.is_none());
+        assert!(end.v32_probe_left.is_none(), "the probe ran on past the caller's AA");
+        drop(end);
+        bm_destroy(raw);
+    }
+
+    #[test]
+    fn the_v32_probe_ends_when_no_aa_comes() {
+        // A caller that is not V.32 at all. The probe must end on its own
+        // countdown and hand the call to the next legacy mode, not sit in AC.
+        let raw = bm_create_v32(1, 19200, None, std::ptr::null_mut(), None, std::ptr::null_mut());
+        assert!(!raw.is_null());
+        let end = unsafe { &mut *raw };
+        assert_eq!(bm_v32_ac_probe(raw), 1);
+        let mut n = 0usize;
+        while end.status == BM_RUNNING && n < (LINE_FS * 20.0) as usize {
+            end.step_inner(0);
+            n += 1;
+        }
+        assert_eq!(end.status, BM_AGREED_OTHER, "the AC probe never gave up");
+        let took = n as f64 / LINE_FS;
+        assert!((took - 4.0).abs() < 0.25, "the probe ran {took:.2} s, not 4");
+        drop(end);
+        bm_destroy(raw);
     }
 
     #[test]
@@ -7605,9 +7669,9 @@ mod ls_tests {
             probed |= matches!(&end.stage, Stage::V32(m) if m.phase() == "AC");
             if end.status != BM_RUNNING { break; }
         }
-        assert!(probed, "no V.32 AC before the other legacy modes");
-        assert_eq!(end.status, BM_AGREED_OTHER);
+        assert_eq!(end.status, BM_AGREED_OTHER, "no hand-back after ANSam");
         assert!(matches!(end.stage, Stage::Done));
+        assert!(!probed, "the answerer probed V.32 itself; C's V.22bis goes first");
     }
 
     #[test]

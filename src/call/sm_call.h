@@ -98,7 +98,8 @@ typedef struct {
     int bm_ec_seen;                 /* last V.42 phase logged */
     long bm_nocarrier;              /* samples since the far end's carrier */
     sm_legacy_detect_t legacy_detector;
-    int legacy_probe;              /* 1: V.22, 2: Bell mark, 3: V.21 mark, 0: disabled */
+    int legacy_probe;              /* 1: V.22, 2: Bell mark, 3: V.21 mark,
+                                      4: V.32 AC probe, 0: disabled */
     long legacy_elapsed;
     int legacy_v22_seen;
 

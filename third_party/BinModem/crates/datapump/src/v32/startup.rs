@@ -345,10 +345,13 @@ pub struct Rates {
     pub at_9600: bool,
     pub at_12000: bool,
     pub at_14400: bool,
+    /// V.32terbo. No Recommendation has it: see [`RATE_BITS`].
+    pub at_16800: bool,
+    pub at_19200: bool,
 }
 
 /// Every rate there is, fastest first.
-pub const EVERY_RATE: [u32; 5] = [14_400, 12_000, 9600, 7200, 4800];
+pub const EVERY_RATE: [u32; 7] = [19_200, 16_800, 14_400, 12_000, 9600, 7200, 4800];
 
 impl Rates {
     /// Every rate from `lowest` to `highest`, which is what a modem told to
@@ -377,6 +380,8 @@ impl Rates {
             9600 => self.at_9600,
             12_000 => self.at_12000,
             14_400 => self.at_14400,
+            16_800 => self.at_16800,
+            19_200 => self.at_19200,
             _ => false,
         }
     }
@@ -388,6 +393,8 @@ impl Rates {
             9600 => self.at_9600 = on,
             12_000 => self.at_12000 = on,
             14_400 => self.at_14400 = on,
+            16_800 => self.at_16800 = on,
+            19_200 => self.at_19200 = on,
             _ => {}
         }
     }
@@ -413,8 +420,20 @@ impl Rates {
 }
 
 /// Where each rate's bit lives, in the B-numbering both tables use.
-const RATE_BITS: [(u32, u32); 5] =
-    [(4800, 5), (7200, 9), (9600, 6), (12_000, 10), (14_400, 12)];
+///
+/// V.32terbo uses B13 for 16 800 and B14 for 19 200. V.32bis reserves these two
+/// bits, and a V.32bis modem ignores them. Thus, a V.32bis far end answers
+/// with a V.32bis rate, and the start-up needs no other change. The Agere
+/// modem sends these bits (D-Modem, `docs/dsp/v32terbo-details.md`).
+const RATE_BITS: [(u32, u32); 7] = [
+    (4800, 5),
+    (7200, 9),
+    (9600, 6),
+    (12_000, 10),
+    (14_400, 12),
+    (16_800, 13),
+    (19_200, 14),
+];
 
 fn bit(s: u16, b: u32) -> bool {
     s & (1 << (15 - b)) != 0
@@ -441,7 +460,8 @@ pub fn rate_signal(rates: Rates) -> u16 {
             set_bit(&mut s, b);
         }
     }
-    // B13 and B14 "shall be set to zero when transmitting" (Note 2).
+    // B13 and B14 "shall be set to zero when transmitting" (Note 2), unless
+    // the offer includes V.32terbo: see `RATE_BITS`.
     s
 }
 
@@ -813,15 +833,32 @@ mod timing {
     pub const SEGMENT_S_BAR: u64 = 16;
     /// Segment 3, at its shortest (5.2.3 gives 1280 to 8192).
     pub const SEGMENT_TRN: u64 = 1280;
-    /// Segment 3 on a line long enough to reflect as well as attenuate.
+    /// How far past the echo search's bound the training segment has to reach.
     ///
     /// Note 3 to 5.4.2 says the training segment "is suitable for training the
     /// echo canceller in the transmitting modem", and allows a longer sequence
-    /// still if one is wanted. One is wanted here. A network reflection has to
-    /// be found before the taps that cancel it can be placed, and then those
-    /// taps have to converge, and both have to happen inside the one stretch
-    /// of the start-up the far end is silent for. The shortest segment allowed
-    /// is half a second, which is enough for one of those jobs.
+    /// still if one is wanted. One is wanted here, but only as long as the
+    /// search needs: a network reflection has to be found before the taps that
+    /// cancel it can be placed, and then those taps have to converge, and both
+    /// have to happen inside the one stretch of the start-up the far end is
+    /// silent for. The search takes the first half of the segment, so every
+    /// symbol past the bound is time the far end spends waiting on us.
+    ///
+    /// What is left over is the returned TRN the match is made against, and
+    /// that part cannot be cut freely. Bisected against the echo-search tests,
+    /// 736 is the least that still finds a reflection 725 ms out and 704 does
+    /// not. The 1280 this replaced cost a 749 ms round trip 0.23 s a segment;
+    /// the flat 4096 floor that sat beside it cost short lines up to a second.
+    pub const TRN_SEARCH_MARGIN: u64 = 736;
+    /// The shortest segment on a line long enough to reflect, whatever the
+    /// search asks for.
+    ///
+    /// The search bound is not the whole of it. Shortening a segment past this
+    /// point still reaches every reflection, and still connects, but the taps
+    /// have less to converge against and a line with drift on it holds a lower
+    /// rate: bisected against tests/v32_acceptance, 4096 is the least that
+    /// holds a 100 ppm cable at its negotiated rate, and 1280 drops it to a
+    /// retrain one step down.
     pub const SEGMENT_TRN_LONG: u64 = 4096;
     /// Scrambled ones before data may flow (5.4.1 e, 5.4.2).
     pub const SETTLE: u64 = 128;
@@ -1201,14 +1238,26 @@ impl Startup {
     /// everything reflected comes back inside the near taps has only one job
     /// to do here, and a longer one has two.
     pub fn training_symbols(&self) -> u64 {
+        // V32_TRN_MS sets the segment outright, in symbols, and ignores
+        // everything below. How much of the start-up the echo search is worth
+        // is a trade for this line and not a constant's business: a real modem
+        // trains in a fraction of this and hunts no reflection at all, so the
+        // search is the thing to give up when speed matters more than a
+        // network echo. 0 or unset, the default, derives the length instead.
+        if let Some(symbols) = trn_override() {
+            return symbols;
+        }
         let near = (ECHO_SPAN_MS * super::BAUD / 1000.0) as u64;
         if self.round_trip > near {
-            // Half of TRN is used for echo search. Leave 640 symbols of
-            // returned TRN after the expected delay: preceding handshake
-            // tones otherwise dilute its correlation.
+            // Half of TRN is used for echo search, and that half has to reach
+            // every delay the measured round trip allows for: the tone
+            // exchange's own underestimate, the width of the taps being placed
+            // and packet buffering. Past the bound there is nowhere a
+            // reflection could be hiding that the search would look, and every
+            // symbol beyond it is time the far end spends waiting on us.
             let packet_slack = (0.064 * super::BAUD).ceil() as u64;
             timing::SEGMENT_TRN_LONG
-                .max(2 * (self.round_trip + packet_slack) + timing::SEGMENT_TRN)
+                .max(2 * (self.round_trip + packet_slack) + timing::TRN_SEARCH_MARGIN)
                 .min(8192)
         } else {
             timing::SEGMENT_TRN
@@ -2266,6 +2315,30 @@ pub struct Modem {
     left_in_training: f64,
 }
 
+/// V32_TRN_MS: how long the training segment should run, in symbols.
+///
+/// The start-up spends 4.3 s of an 11.6 s call on this one segment at a
+/// typical round trip, and all of it buys the same thing — a network reflection
+/// found and cancelled. A real modem does not hunt one and trains in a fraction
+/// of this, so how much the search is worth is a question about the line, not a
+/// constant's business, and this answers it without a rebuild. Set it to what
+/// the segment should cost in milliseconds; unset or unusable, the length is
+/// derived from the round trip instead.
+///
+/// 5.2.3's 1280 to 8192 symbols is the range either way, and a setting outside
+/// it is pulled back in rather than refused: the alternative is a start-up that
+/// will not begin.
+fn trn_override() -> Option<u64> {
+    std::env::var("V32_TRN_MS").ok()?.trim().parse::<f64>().ok()
+        .filter(|ms| ms.is_finite() && *ms > 0.0).map(trn_symbols)
+}
+
+/// A number of milliseconds turned into a training segment of that many
+/// symbols, pulled back into what 5.2.3 allows.
+fn trn_symbols(ms: f64) -> u64 {
+    ((ms * super::BAUD / 1000.0).round() as u64).clamp(timing::SEGMENT_TRN, 8192)
+}
+
 /// How far back the first run of taps looks, in milliseconds.
 ///
 /// The reflection off a hybrid, which is immediate, and a little of what the
@@ -2926,5 +2999,16 @@ mod tests {
         let none = rate_signal(Rates::default());
         assert!(is_rate_signal(none));
         assert_eq!(offered_rate(none), 0);
+    }
+
+    /// V32_TRN_MS decides how long the start-up spends on TRN, and the range
+    /// it is pulled back into is 5.2.3's. A setting outside it is clamped
+    /// rather than refused: the alternative is a start-up that will not begin.
+    #[test]
+    fn the_training_segment_knob_stays_inside_the_standard() {
+        // 1 s at 2400 baud is 2400 symbols, inside 1280 to 8192.
+        assert_eq!(trn_symbols(1000.0), 2400);
+        assert_eq!(trn_symbols(1.0), timing::SEGMENT_TRN);
+        assert_eq!(trn_symbols(99999.0), 8192);
     }
 }

@@ -729,7 +729,10 @@ impl Modem {
             low_carrier_3200: true,
             high_carrier_3200: true,
             transmit_3429: true,
-            can_reduce_power: false,
+            // The call modem's INFO1c says how much this transmitter is to be
+            // reduced, and `Settings::new` hands that to `qam::Transmitter`,
+            // so this end can go below the nominal power level.
+            can_reduce_power: true,
             asymmetry: 5,
             cme: false,
             constellation_1664: true,

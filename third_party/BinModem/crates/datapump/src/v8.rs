@@ -1416,6 +1416,33 @@ mod tests {
         assert_eq!(answering, Status::Agreed(Modulation::V34Duplex));
     }
 
+    /// Both proprietary gates on at once (`V90_K56=1` and `V90_X2=1`): an
+    /// answering end that offers K56flex by V.8 bis must still offer x2 to a
+    /// caller that offers V.34 and no PCM.
+    #[test]
+    fn k56_and_x2_gates_together_still_offer_x2() {
+        let modes = Modulations::of(&[Modulation::V34Duplex, Modulation::V32bis]);
+        let mut c = Modem::new(Role::Calling, CallFunction::Data, modes, FS).offering_lapm();
+        c.menu.access = Some(Access::default());
+        let mut a = Modem::new(Role::Answering, CallFunction::Data, all(), FS)
+            .offering_lapm()
+            .offering_pcm_on(Pcm { digital: true, ..Pcm::default() }, Access { digital: true, ..Access::default() })
+            .offering_k56_v8bis()
+            .offering_x2();
+        let (mut ci, mut ai, mut turned) = (0.0, 0.0, false);
+        for _ in 0..(12.0 * FS) as usize {
+            let ct = c.step(ci);
+            let at = a.step(ai);
+            turned |= a.sign < 0.0;
+            ci = at;
+            ai = ct;
+        }
+        assert_eq!(c.status(), Status::Agreed(Modulation::V34Duplex), "caller: {:?}", c.status());
+        assert_eq!(a.status(), Status::Agreed(Modulation::V34Duplex), "answerer: {:?}", a.status());
+        assert!(a.x2_offered(), "the x2 offer was not made: {:?}", a.phase());
+        assert!(turned, "the carrier never turned");
+    }
+
     #[test]
     fn v23_joint_menu_selects_transparent_protocol_at_both_ends() {
         let modes=Modulations::of(&[Modulation::V23Duplex]);

@@ -141,6 +141,12 @@ pub enum Output {
     Fallback,
 }
 
+/// How long the answering end waits for a V.8 bis caller before it gives way
+/// to ordinary V.8, counted from the CRe it opened with. Both offerings wait
+/// this long, so a caller with no V.8 bis reaches V.8 at the same point either
+/// way; the plain offering would otherwise fall back to the station default.
+pub const V8BIS_GIVE_UP: f64 = 3.0;
+
 /// The answering end's V.8 bis: BinModem 4's station ([`crate::v8bis_station`])
 /// opening with CRe, with this server's V.92 QC2a request watched for
 /// alongside it. What the station agrees is handed to V.8 as before.
@@ -163,17 +169,20 @@ impl Answerer {
             v90_digital:pcm,v92_digital:pcm,..Data::default()};
         let id=Identification {v8:true,ack1:true,
             network:pcm.then(||Network {digital:true,..Network::default()}),..Identification::default()};
-        // One CRe: a caller with no V.8 bis is kept from its answer tone for
-        // 3.4 s rather than 9.4 s.
-        let station=crate::v8bis_station::Station::answering(M::data(K::Cl,id,data),Signal::CRe,fs).attempts(1);
+        // One CRe, and [`V8BIS_GIVE_UP`] after it: a caller with no V.8 bis
+        // reaches its answer tone after 3 s rather than the 9.4 s three
+        // attempts would cost.
+        let station=crate::v8bis_station::Station::answering(M::data(K::Cl,id,data),Signal::CRe,fs)
+            .attempts(1).patience(V8BIS_GIVE_UP);
         Self {station,qc:MessageRx::new(fs,true),done:false,k56:false}
     }
     /// V.8 bis offering K56flex: the ordinary offering's standard fields,
     /// with K56flex's block — the one a real K56flex server sent — in the
     /// non-standard field, so a K56flex caller selects it while a plain
     /// V.8 bis caller still finds the modulations it can use. CRe at the
-    /// messages' level, one attempt with a two-second wait so a caller
-    /// without V.8 bis reaches its answer tone soon after.
+    /// messages' level, one attempt with a three-second wait so a caller
+    /// without V.8 bis still reaches its answer tone, at the same point the
+    /// ordinary offering gives up.
     pub fn offering_k56(fs:f64,ours:Modulations,lapm:bool,pcm:bool)->Self {
         use v8::bis::{Data,Identification,Kind as K,Message as M,Network,Signal};
         let data=Data {v42:lapm,v34:ours.contains(Modulation::V34Duplex),
@@ -186,7 +195,7 @@ impl Answerer {
         cl.non_standard=crate::k56::ns::capabilities(false).non_standard;
         let station=crate::v8bis_station::Station::answering(cl,Signal::CRe,fs)
             .attempts(1)
-            .patience(2.0)
+            .patience(V8BIS_GIVE_UP)
             .loud_opening(true);
         Self {station,qc:MessageRx::new(fs,true),done:false,k56:true}
     }
