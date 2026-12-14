@@ -25,9 +25,9 @@ line.
 
 | Modulation | Down / up (bit/s) | How it is selected | Status |
 |---|---|---|---|
-| V.90 | up to 56 000 / 33 600 | V.8, caller offers V.90 | Main mode, live-tested |
-| V.92 PCM upstream | up to 56 000 / 48 000 | V.8, caller offers V.92; needs `V92_PCM_UPSTREAM=1` | Experimental |
-| V.92 Quick Connect, modem-on-hold | as V.90 | V.8 / V.8bis | Experimental |
+| V.90 | up to 56 000 / 33 600 | V.8, caller offers V.90 | Main mode, live-tested on CX93010 USB |
+| V.92 PCM upstream | up to 56 000 / 48 000 | V.8, caller offers V.92; needs `V92_PCM_UPSTREAM=1` | tested on CX93010 USB |
+| V.92 Quick Connect, modem-on-hold | as V.90 | V.8 / V.8bis | Tested on CX93010 USB |
 | U.S. Robotics x2 | up to 56 000 / 33 600 | caller's x2 marker in V.34 phase 2; needs `V90_X2=1`, mu-law only | Experimental |
 | K56flex | 32 000–56 000 / V.34 upstream | V.8 bis selects it; needs `V90_K56=1` | Simulation-tested |
 | V.34 | up to 33 600 | V.8, or fallback from failed V.90 training | Live-tested |
