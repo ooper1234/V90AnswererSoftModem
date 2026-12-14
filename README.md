@@ -7,7 +7,7 @@ bit/s, V.42 error correction with V.42bis/V.44 compression, and gives each
 caller a PPP internet connection. Fax machines can call the same number:
 faxes arrive at up to 33 600 bit/s (V.34 Super G3) and are saved as PDFs.
 
-Test Number: +1-616-988-2103
+Test Number: +1-616-988-2103 (active)
 
 It uses the vendored [BinModem](https://github.com/CasualArclamp/BinModem)
 engine. It is experimental: it works on live calls, but long-call
