@@ -54,9 +54,7 @@ firmware. Its training and pulse shapes are not the Courier's, so a real
 U.S. Robotics Courier may not connect; BinModem dialling with `AT+MS=HST`
 does. HST 16 800 and 4 800 are not implemented.
 
-**Not supported:** V.32terbo, V.FC. K56flex (1997 Rockwell/Lucent PCM
-scheme) is answered when `V90_K56=1` and the caller selects it in V.8 bis;
-it has only been tested in simulation.
+**Not supported:** B212, B202
 
 ## Fax on the same number
 
