@@ -1,22 +1,50 @@
 # V90AnswererSoftModem
 
-A Linux software modem server. Dial-up modems call it over a G.711 phone
-line (an ATA or a SIP trunk) into Asterisk, and it answers like an ISP's
-modem bank. It supports V.90 and V.92 56k, the older standards down to 300
-bit/s, V.42 error correction with V.42bis/V.44 compression, and gives each
-caller a PPP internet connection. Fax machines can call the same number:
-faxes arrive at up to 33 600 bit/s (V.34 Super G3) and are saved as PDFs.
+**Run your own 56k dial-up ISP on a Linux box, with no modem hardware.**
 
-Test Number: +1-616-988-2103 (active)
-
-It uses the vendored [BinModem](https://github.com/CasualArclamp/BinModem)
-engine. It is experimental: it works on live calls, but long-call
-reliability depends heavily on the phone line.
+Plug an old modem into a VoIP adapter (ATA), or point a SIP trunk at it, and
+this server answers like an ISP's modem bank: V.90 and V.92 56k down to
+300 bit/s, V.42 error correction with V.42bis/V.44 compression, and a PPP
+internet connection for every caller. Fax machines can call the same number,
+and their faxes arrive as PDFs at up to 33 600 bit/s (V.34 Super G3).
 
 ![Dialled in at 53.2 kbit/s, browsing Google in RetroZilla](docs/images/windows-xp-dialup-53k.jpg)
 
 *A Windows XP laptop dialled in through this server: connected at 53.2
 kbit/s.*
+
+## Try it now
+
+Dial the public test number from any modem: **+1-616-988-2103**.
+
+You should hear the handshake, get CONNECT, then PPP and the internet. If you
+try it, please open an issue with your modem model and the speed you got,
+good or bad.
+
+## Run your own
+
+```sh
+git clone https://github.com/ooper1234/V90AnswererSoftModem.git
+cd V90AnswererSoftModem
+./setup.sh
+```
+
+`setup.sh` asks a few questions (ATA or SIP provider, ports, which modes),
+then builds and starts Asterisk, the modem answerer and the fax answerer in
+Docker. Installers for Linux and Windows are on the
+[latest release](https://github.com/ooper1234/V90AnswererSoftModem/releases/latest).
+See [Quick setup](#quick-setup-all-in-one) for the details.
+
+**You need** Linux with Docker (or Windows with Docker Desktop) and a phone
+line that stays G.711 u-law end to end: an ATA such as a Linksys PAP2 with a
+modem on its phone port, or a SIP trunk that does not re-encode calls. See
+[What you need](#what-you-need).
+
+**Status:** experimental, but it works on live calls. V.90, V.92, V.34,
+V.32bis and V.22bis are tested with real modems; long-call reliability
+depends heavily on the phone line. Every mode and its test status is in the
+table below. The modem and fax engines come from the vendored
+[BinModem](https://github.com/CasualArclamp/BinModem).
 
 ## Modulations
 
