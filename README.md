@@ -17,9 +17,15 @@ kbit/s.*
 
 Dial the public test number from any modem: **+1-616-988-2103**.
 
+use "dialup" for both username and password for PPP internet connection.
+
 You should hear the handshake, get CONNECT, then PPP and the internet. If you
 try it, please open an issue with your modem model and the speed you got,
 good or bad.
+
+Theres 2 BBSes in my Test number:
+1. tuxedocatlounge(both username and password)
+2. fozztexx(both username and password)
 
 ## Run your own
 
