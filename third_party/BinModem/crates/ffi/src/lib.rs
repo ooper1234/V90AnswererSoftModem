@@ -3777,7 +3777,7 @@ fn start_error_control(&mut self) {
         // by default; data-window refitting is an explicit experimental opt-in.
         self.update_echo_tracking();
         self.echo.hold_fits = matches!(&self.stage, Stage::V90(m)
-            if (m.is_v90() || m.is_k56()) && (m.phase().starts_with("V.90 phase 4") || self.v90_in_data));
+            if (m.is_v90() || m.is_k56()) && (m.phase().starts_with("V.90 phase 4") || m.phase().starts_with("K56flex phase 4") || self.v90_in_data));
         let raw_in = input as f64 / 32768.0;
         // BM_ECHO_BYPASS=1: hand every stage the raw line, as the V.8 stage
         // now always does. A diagnostic for telling a canceller fault from a
@@ -7879,6 +7879,78 @@ mod recorded_training_checks {
         assert!(ansam,"ANSam never began");
     }
 
+    /// V90_CAPTURE=line-00000086-0.wav (2026-12-20 call 31 on 5551092, run
+    /// with V90_X2=1): a V.34-only caller (menu c1 45 13 90 2a 0d) sent its
+    /// one INFO0c with an 11 ms gap in the audio through it (8.882-8.893 s),
+    /// so its CRC failed, and went on to tone A. The answer modem sent INFO0a
+    /// once and waited out the twenty seconds; 11.2.2.2.1 has it send INFO0a
+    /// again. The recording cannot answer, so what is checked is the repeat.
+    #[test]
+    #[ignore = "requires the saved x2-on-offer damaged INFO0c recording (line-00000086)"]
+    fn recorded_x2_on_offer_repeats_info0a_for_a_lost_info0c() {
+        let raw=std::fs::read(std::env::var("V90_CAPTURE").unwrap()).unwrap();
+        let mut p=12;
+        let data=loop {let n=u32::from_le_bytes(raw[p+4..p+8].try_into().unwrap()) as usize;
+            if &raw[p..p+4]==b"data" {break &raw[p+8..p+8+n];} p+=8+n+(n&1);};
+        let end=bm_create_v90(1,None,std::ptr::null_mut(),None,std::ptr::null_mut());
+        let mut started=None;
+        let mut repeats=0;
+        for (i,f) in data.chunks_exact(4).take(12*8000).enumerate() {
+            bm_service(end);
+            bm_step(end,i16::from_le_bytes([f[0],f[1]]) as c_int);
+            let a=unsafe{&*end};
+            if let Stage::V90(m)=&a.stage {
+                started.get_or_insert(i as f64/8000.0);
+                repeats=m.v34().phase2().recoveries();
+            }
+        }
+        bm_destroy(end);
+        eprintln!("x2-on-offer phase 2 began at {started:?} s, INFO0a repeats by 12 s: {repeats}");
+        assert!(started.is_some(),"the handover never happened");
+        assert!(repeats>=1,"INFO0a was never sent again for the lost INFO0c");
+    }
+
+    /// Bench: each V90_CAPTURES file run the way sm_daemon runs a call, one
+    /// 20 ms chunk at a time (bm_service, then 160 bm_step), timing each
+    /// chunk. Prints the slow ones (over V90_SLOW_MS, default 10) with the
+    /// stage they were in, and a summary per file.
+    #[test]
+    #[ignore = "bench; requires V90_CAPTURES"]
+    fn bench_chunk_times() {
+        let slow_ms: f64 = std::env::var("V90_SLOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+        let secs: f64 = std::env::var("V90_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0);
+        for path in std::env::var("V90_CAPTURES").unwrap().split(',') {
+            let raw = std::fs::read(path).unwrap();
+            let mut p = 12;
+            let data = loop {
+                let n = u32::from_le_bytes(raw[p + 4..p + 8].try_into().unwrap()) as usize;
+                if &raw[p..p + 4] == b"data" { break &raw[p + 8..p + 8 + n]; }
+                p += 8 + n + (n & 1);
+            };
+            let end = bm_create_v90(1, None, std::ptr::null_mut(), None, std::ptr::null_mut());
+            let samples: Vec<c_int> = data.chunks_exact(4).take((secs * 8000.0) as usize)
+                .map(|f| i16::from_le_bytes([f[0], f[1]]) as c_int).collect();
+            let mut times = Vec::new();
+            for (ci, chunk) in samples.chunks(160).enumerate() {
+                let t = std::time::Instant::now();
+                bm_service(end);
+                for &x in chunk { bm_step(end, x); }
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                times.push(ms);
+                if ms > slow_ms {
+                    let a = unsafe { &*end };
+                    let ph = match &a.stage { Stage::V8(m) => format!("V8 {}", m.phase()), Stage::V90(m) => format!("V90 {}", m.phase()), _ => "other".into() };
+                    println!("SLOW {:>6.2}s {ms:6.1} ms  {ph}", ci as f64 * 0.02);
+                }
+            }
+            bm_destroy(end);
+            let mut s = times.clone(); s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let q = |f: f64| s[((s.len() - 1) as f64 * f) as usize];
+            println!("SUMMARY {path}: chunks {} median {:.2} p99 {:.2} max {:.1} ms, over {slow_ms} ms: {}",
+                s.len(), q(0.5), q(0.99), q(1.0), s.iter().filter(|&&x| x > slow_ms).count());
+        }
+    }
+
     #[test]
     #[ignore = "requires a supplied failed Quick Connect stereo recording"]
     fn recorded_live_path_accepts_qc2() {
@@ -8160,7 +8232,10 @@ mod k56_capture_replay {
             let stage = name(before);
             let delay = before.echo.delay;
             let peak = before.echo.peak;
+            let t0 = std::time::Instant::now();
             bm_step(end, (*s * 32767.0) as c_int);
+            let took = t0.elapsed().as_secs_f64() * 1000.0;
+            if took > 5.0 { eprintln!("SLOW step at {:8.3} s: {:.1} ms", i as f64 / 8000.0, took); }
             let now = name(unsafe { &*end });
             if now != stage {
                 eprintln!(

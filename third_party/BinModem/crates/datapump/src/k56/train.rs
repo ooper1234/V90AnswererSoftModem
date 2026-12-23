@@ -99,6 +99,8 @@ pub struct Training {
     mp_at: usize,
     /// TRN2B's length where a client has said what it was.
     trn2b_length: Option<usize>,
+    /// TRN2B's least length: [`TRN2B`], longer when MP goes again.
+    trn2b_min: usize,
 }
 
 impl Default for Training {
@@ -126,6 +128,7 @@ impl Training {
             mp: None,
             mp_at: 0,
             trn2b_length: None,
+            trn2b_min: TRN2B,
         }
     }
 
@@ -135,6 +138,7 @@ impl Training {
         self.renegotiation = true;
         self.phase4 = 1;
         self.mp = None;
+        self.trn2b_min = TRN2B;
         self.enter(Segment::R2);
     }
 
@@ -195,6 +199,16 @@ impl Training {
     /// start from here, once TRN2B has its least and the grid allows.
     pub fn send_mp(&mut self, mp: Vec<bool>, mp_prime: Vec<bool>) {
         self.mp = Some((mp, mp_prime));
+    }
+
+    /// TRN2B, MP, MP' and E again, out of data mode, for a client still
+    /// sending its MP unacknowledged: ours was lost. TRN2B runs at least
+    /// `trn2b` symbols, for the client's receiver to settle on its levels
+    /// after the data symbols, and ends on the grid of 24 as the first did,
+    /// so data starts where the client works it out from the MP it reads.
+    pub fn resend_mp(&mut self, trn2b: usize) {
+        self.enter(Segment::Trn2b);
+        self.trn2b_min = trn2b.max(TRN2B);
     }
 
     /// Whether our MP is due and not yet given.
@@ -272,7 +286,7 @@ impl Training {
                 Segment::Trn2b if self.trn2b_length.is_some() => self.trn2b_length,
                 Segment::Trn2b => {
                     let due = self.mp.is_some()
-                        && self.at >= TRN2B
+                        && self.at >= self.trn2b_min
                         && self.grid.is_some_and(|g| (g + self.mp_to_data() as u64).is_multiple_of(GRID));
                     due.then_some(self.at)
                 }

@@ -41,6 +41,9 @@ use crate::v34::trellis::Code as TrellisCode;
 
 /// The network's rate.
 pub const FS: f64 = 8000.0;
+/// Seconds from R1's first symbol to its echo being on the line, as far as
+/// the canceller cares: the local hybrid's echo is back in 0.1 s.
+const ECHO_ARRIVED: f64 = 0.5;
 
 /// The start-up's time limit. The reference call (the facts' "Harness")
 /// took some 11 s from INFO1a to data.
@@ -50,6 +53,17 @@ const STARTUP: f64 = 30.0;
 const J_WAIT: f64 = 3.0;
 /// The client's MP after TRN2B began: D-Modem's 8 s.
 const MP_WAIT: f64 = 8.0;
+/// Data mode this long with the client's MP still coming unacknowledged:
+/// our MP was lost on the way down, so it goes again. A client that read
+/// it sends MP' and E within a second (0.7 s on a clean line).
+const MP_RESEND: f64 = 2.0;
+/// The client's last MP this recent, for it to count as still coming.
+const MP_RECENT: f64 = 0.5;
+/// The TRN2B before MP goes again: two seconds of its levels, for the
+/// client's receiver to settle after the data symbols. BinModem's client
+/// missed every frame of an MP after one second, and read them all after
+/// two.
+const RESEND_TRN2B: usize = 16_000;
 /// A renegotiation's, from the client's S.
 const RENEGOTIATION: f64 = 8.0;
 /// The fastest downstream: rate code 13, 56000 bit/s.
@@ -109,6 +123,10 @@ pub struct Modem {
     /// Silence 2's symbols, for the J's wait.
     silence_2: usize,
     trn2b: usize,
+    /// A reversal before our Js has been noted once already.
+    echo_reversal_noted: bool,
+    /// Where R1 began, for when our echo is on the line.
+    r1_from: Option<u64>,
     rx: Receiver,
     reader: Reader,
     size: Size,
@@ -119,7 +137,13 @@ pub struct Modem {
     j: Option<[bool; 16]>,
     finder: Finder,
     client_mp: Option<Mp>,
+    /// When the client's MP was last read.
+    client_mp_at: u64,
     ours: Option<Mp>,
+    /// When data mode began after our MP, until the client's E.
+    data_at: Option<u64>,
+    /// Our MP sent again, for a client that did not read it.
+    mp_resends: u32,
     decoder: Option<UpstreamDecoder>,
     b1_up: usize,
     received: Vec<bool>,
@@ -142,6 +166,8 @@ impl Modem {
             settings,
             now: 0,
             stage: Stage::AwaitS,
+            echo_reversal_noted: false,
+            r1_from: None,
             status: Status::Running,
             deadline: Some(((STARTUP * FS) as u64, "the K56flex start-up did not finish")),
             training: Training::new(),
@@ -164,7 +190,10 @@ impl Modem {
             j: None,
             finder: Finder::new(),
             client_mp: None,
+            client_mp_at: 0,
             ours: None,
+            data_at: None,
+            mp_resends: 0,
             decoder: None,
             b1_up: 0,
             received: Vec::new(),
@@ -282,6 +311,9 @@ impl Modem {
     /// One network sample in, one level out (a codeword's value over 32768).
     pub fn step(&mut self, input: f64) -> f64 {
         self.now += 1;
+        if self.r1_from.is_none() && self.training.segment() == Segment::R1 {
+            self.r1_from = Some(self.now);
+        }
         self.rx.feed(input);
         if matches!(self.stage, Stage::Data | Stage::RenegotiationS) && self.retrain_watch.feed(input, FS) {
             // V.34 11.5: tone B from the call modem. Phase 2 again, and the
@@ -340,14 +372,41 @@ impl Modem {
                 self.start_renegotiation();
                 return self.next_code();
             }
+            if self.our_mp_lost() {
+                self.resend_mp();
+                return self.next_code();
+            }
             self.fill_frame();
         }
         self.training.data_symbol();
         self.frame.pop_front().unwrap_or(0x80)
     }
 
+    /// In data mode after our MP, the client's E not in, and its MP still
+    /// coming: with no acknowledgement in it, it never read ours; with one,
+    /// it read our MP and not our MP', and waits for that before its E.
+    fn our_mp_lost(&self) -> bool {
+        self.stage == Stage::Phase4
+            && !self.training.is_renegotiation()
+            && self.data_at.is_some_and(|at| self.now >= at + (MP_RESEND * FS) as u64)
+            && self.client_mp.is_some()
+            && self.now < self.client_mp_at + (MP_RECENT * FS) as u64
+    }
+
+    fn resend_mp(&mut self) {
+        self.mp_resends += 1;
+        let what = if self.client_mp.is_some_and(|mp| mp.acknowledge) { "our MP'" } else { "ours" };
+        self.note(format!("the client's MP still says it has not read {what}: TRN2B and MP again ({})", self.mp_resends));
+        self.in_training = true;
+        self.encoder = None;
+        self.frame.clear();
+        self.data_at = None;
+        self.training.resend_mp(RESEND_TRN2B);
+    }
+
     fn begin_data(&mut self) {
         self.in_training = false;
+        self.data_at = Some(self.now);
         let Some(mp) = self.client_mp else {
             self.fail("data mode with no MP from the client");
             return;
@@ -438,8 +497,49 @@ impl Modem {
         self.deadline = Some((self.now + (RENEGOTIATION * FS) as u64, "the client's renegotiation did not finish"));
     }
 
+    /// The client silent while this end sends R1, TRN1A to TRN1C and Js:
+    /// four seconds of line that carry nothing but this end's own echo, for
+    /// the echo canceller to find and fit. The client's PP and TRN later
+    /// arrive with silence 2 under them, but its J', TRN and MP arrive under
+    /// our R2 and TRN2A, and a line that hands that back only 10 dB down
+    /// leaves the 16-point TRN unreadable: "the client's MP did not come",
+    /// though the same call with the echo taken out reads the MP and
+    /// connects at 32000 (a CX93001 in voice mode, through the local ATA).
+    pub fn far_end_silent(&self) -> bool {
+        self.stage == Stage::AwaitS
+            && matches!(
+                self.training.segment(),
+                Segment::R1 | Segment::Trn1a | Segment::Trn1b | Segment::Trn1c | Segment::Js
+            )
+    }
+
+    /// The far end silent and our echo on the line: R1 half a second gone.
+    pub fn far_end_quiet(&self) -> bool {
+        self.far_end_silent() && self.r1_from.is_some_and(|from| self.now >= from + (ECHO_ARRIVED * FS) as u64)
+    }
+
+    /// Whether our Js has gone, so the client may be sending S.
+    fn client_may_send(&self) -> bool {
+        !matches!(
+            self.training.segment(),
+            Segment::Silence1 | Segment::R1 | Segment::Trn1a | Segment::Trn1b | Segment::Trn1c | Segment::Js
+        )
+    }
+
     fn heard(&mut self, heard: Heard) {
         match heard {
+            // The client sends S only once it has our Js ("Upstream and
+            // J24"). A reversal heard before that is our own R1 and TRN1A
+            // coming back: through an analogue caller's line the echo is
+            // 14 dB down and turns over like S into S-bar, and training on
+            // it failed every call. So it is not the client's; listen on.
+            Heard::Reversal { .. } if self.stage == Stage::AwaitS && !self.client_may_send() => {
+                if !self.echo_reversal_noted {
+                    self.echo_reversal_noted = true;
+                    self.note("a reversal before our Js: our own echo, not the client's S".to_owned());
+                }
+                self.rx.hunt();
+            }
             Heard::Reversal { at } if self.stage == Stage::AwaitS => {
                 self.rx.train(Reference::PpThenTrn, Mode::Call, at);
                 self.stage = Stage::Training;
@@ -594,6 +694,7 @@ impl Modem {
                 self.now as f64 / FS, mp.call_to_answer, mp.answer_to_call, mp.rates, mp.acknowledge
             );
         }
+        self.client_mp_at = self.now;
         if self.ours.is_some() {
             self.client_mp = Some(mp);
             return;

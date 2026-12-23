@@ -379,6 +379,11 @@ pub struct Modem {
     finder: Finder,
     server_mp: Option<Mp>,
     data_from: Option<u64>,
+    /// The server's last MP frame read: the symbol its CRC ended in, and
+    /// whether it was MP'.
+    last_mp_frame: Option<(u64, bool)>,
+    /// Where data starts, as the MP' frame after an MP frame placed it.
+    exact_from: Option<u64>,
     /// The downstream rate's index, 0 (32000) to 12 (56000).
     index: usize,
     decoder: Option<Decoder>,
@@ -471,6 +476,8 @@ impl Modem {
             finder: Finder::new(),
             server_mp: None,
             data_from: None,
+            last_mp_frame: None,
+            exact_from: None,
             index: 0,
             decoder: None,
             frame: Vec::with_capacity(FRAME),
@@ -541,6 +548,7 @@ impl Modem {
     /// The upstream of a renegotiation: S, S-bar, TRN on four points, and
     /// MP asking for `index`, until the server's MP and MP' are in.
     fn renegotiate_up(&mut self, index: usize) {
+        self.rx.hold_through_noise(true);
         // The rate being read stays until the server's MP says the new one.
         let up = &mut self.up;
         up.mp = Mp { answer_to_call: index as u8 + 1, acknowledge: false, ..up.mp };
@@ -778,6 +786,13 @@ impl Modem {
                         return;
                     }
                     self.up.then(&[Up::S, Up::SBar, Up::Pp, Up::Trn(PHASE3_TRN, Size::Four), Up::J24]);
+                    // A codec whose own sending leaks into what it hears
+                    // (the CX93001 in voice mode) is noisy from here until it
+                    // stops changing what it sends, seconds into data mode;
+                    // the line is what training found, so the receiver holds
+                    // through all of it rather than learn the noise.
+                    self.rx.hold_through_noise(true);
+                    self.rx.keep();
                     self.down = Down::Silence;
                 }
             }
@@ -801,7 +816,24 @@ impl Modem {
                     // magnitude, one in a renegotiation; the descrambler is
                     // in step after 23.
                     let levels = if self.renegotiation { pad1_levels(0) } else { pad2_levels(0) };
-                    self.rx.set_slicer(Slicer::Levels(Box::new(std::array::from_fn(|_| levels.clone()))));
+                    // Gated: until the server's MP is read, noise is no
+                    // lesson in its levels. TRN2B's levels alone: with the
+                    // data constellations' among them, the CX93001's noisy
+                    // TRN2B was read onto data levels between them, and the
+                    // receiver taught wrong never read the MP that the same
+                    // audio read on TRN2B's own.
+                    self.rx.set_slicer(Slicer::Gated(Box::new(std::array::from_fn(|_| levels.clone()))));
+                    // What it feeds back is the nearest of the data levels
+                    // too: the server may be sending data already, and a
+                    // TRN2B level fed back for a data symbol is wrong.
+                    let mut wide = levels.clone();
+                    wide.extend((0..=self.index).flat_map(data_levels));
+                    wide.sort_by(f64::total_cmp);
+                    wide.dedup();
+                    self.rx.feed_gate(Some(Box::new(std::array::from_fn(|_| wide.clone()))));
+                    // As Js left it: since, silence 2 and TRN2A taught it
+                    // little on a clean line, and on a noisy one the noise.
+                    self.rx.restore();
                 }
                 if n >= self.trn2b {
                     self.phase4_symbol(n, symbol.value);
@@ -810,12 +842,20 @@ impl Modem {
             Down::Ready => {
                 self.phase4_symbol(n, symbol.value);
                 let Some(from) = self.data_from else { return };
+                if n + 1 == from && !self.up.acked {
+                    // The server's MP' is not in, so our E is not out and
+                    // the server will send its MP again: data then.
+                    self.note("data was due and the server's MP' has not been read: waiting for it again".to_owned());
+                    self.data_from = None;
+                    return;
+                }
                 if n + 1 == from {
                     let levels = data_levels(self.index);
                     self.rx.set_slicer(Slicer::Levels(Box::new(std::array::from_fn(|_| levels.clone()))));
                     self.decoder = Some(Decoder::new(self.index, Route::default()));
                     self.frame.clear();
                     self.frames = 0;
+                    self.rx.hold_through_noise(false);
                     self.down = Down::Data;
                     if self.renegotiation {
                         self.note(format!("data again at {} bit/s", self.downstream));
@@ -898,10 +938,12 @@ impl Modem {
 
     /// The server's MP, whose last bit came in symbol `n`.
     fn heard_mp(&mut self, n: u64, mp: Mp) {
-        if mp.acknowledge {
-            if !self.up.acked {
-                self.note("the server's MP'".to_owned());
-            }
+        self.place_mp_prime(n, mp.acknowledge);
+        // E goes up only once data has its place: an MP' read with no MP
+        // before it, after the server sent its MP again, places nothing, and
+        // MP' with no E up has the server send TRN2B and MP once more.
+        if mp.acknowledge && !self.up.acked && self.data_from.is_some() {
+            self.note("the server's MP'".to_owned());
             self.up.acked = true;
         }
         if self.server_mp.is_some() {
@@ -953,8 +995,43 @@ impl Modem {
         self.upstream = framing.primary;
         self.up.mp = self.up.mp.acknowledged();
         self.server_mp = Some(mp);
-        self.data_from = Some(start + to_data);
+        self.data_from = Some(self.exact_from.filter(|&f| f > n).unwrap_or(start + to_data));
         self.down = Down::Ready;
+    }
+
+    /// The first MP' frame straight after an MP frame is where MP' began, to
+    /// the symbol, with no grid to go by: data follows it by MP' and E. The
+    /// grid counted from TRN1B is out by as many symbols as the receiver
+    /// slipped since -- two through a noise burst that cost the server's
+    /// first MP, and every data frame after decoded wrong.
+    fn place_mp_prime(&mut self, n: u64, prime: bool) {
+        let bits = self.phase4_bits();
+        let frame = MP_BITS / bits;
+        // The finder has the MP when its CRC is in, three fill bits short
+        // of the frame's end.
+        let crc_end = (MP_BITS - 3 - 1) / bits;
+        let after_mp = matches!(self.last_mp_frame, Some((m, false)) if m + frame == n);
+        self.last_mp_frame = Some((n, prime));
+        if !prime || !after_mp {
+            return;
+        }
+        let from = n - crc_end + train::MP as u64 + train::E_BITS as u64 / bits;
+        self.exact_from = Some(from);
+        if self.server_mp.is_none() {
+            return;
+        }
+        match self.data_from {
+            Some(was) if was == from => {}
+            Some(was) if n >= was => {}
+            was => {
+                if let Some(was) = was {
+                    self.note(format!("MP' began where the grid did not have it: data from symbol {from}, not {was}"));
+                } else {
+                    self.note(format!("the server's MP' again: data from symbol {from}"));
+                }
+                self.data_from = Some(from);
+            }
+        }
     }
 
     /// The upstream rate: the server's `rate_ca`, within ours and its mask.
@@ -1465,18 +1542,48 @@ mod tests {
         client: Modem,
         up: Vec<f64>,
         ticks: u64,
+        /// The server's own output coming back to it: (delay line, gain).
+        echo: Option<(VecDeque<f64>, f64)>,
+        /// Noise over the downstream for this many ticks once the server
+        /// has the client's MP: (ticks, amplitude, from, generator).
+        burst: Option<(u64, f64, Option<u64>, u64)>,
     }
 
     impl Call {
         fn new(net: Network) -> Self {
             let settings = Settings { band: Band::new(SymbolRate::S3200, false), top: server::TOP, top_upstream: 13 };
-            Self { net, server: server::Modem::new(settings), client: Modem::new(FS, &info1a()), up: Vec::new(), ticks: 0 }
+            Self { net, server: server::Modem::new(settings), client: Modem::new(FS, &info1a()), up: Vec::new(), ticks: 0, echo: None, burst: None }
+        }
+
+        /// The server hears itself `db` down, `seconds` late, as a caller's
+        /// hybrid sends it back.
+        fn with_echo(mut self, db: f64, seconds: f64) -> Self {
+            self.echo = Some((VecDeque::from(vec![0.0; (seconds * 8000.0) as usize]), 10f64.powf(-db / 20.0)));
+            self
         }
 
         fn tick(&mut self) {
-            let to_server = self.net.up(&self.up);
+            let mut to_server = self.net.up(&self.up);
             self.up.clear();
-            let from_server = self.server.step(to_server);
+            if let Some((line, gain)) = self.echo.as_ref() {
+                to_server += gain * line.front().copied().unwrap_or(0.0);
+            }
+            let mut from_server = self.server.step(to_server);
+            if let Some((line, _)) = self.echo.as_mut() {
+                line.pop_front();
+                line.push_back(from_server);
+            }
+            if let Some((ticks, amplitude, from, x)) = self.burst.as_mut() {
+                if from.is_none() && self.server.client_mp().is_some() {
+                    *from = Some(self.ticks);
+                }
+                if from.is_some_and(|f| self.ticks >= f && self.ticks < f + *ticks) {
+                    *x ^= *x << 13;
+                    *x ^= *x >> 7;
+                    *x ^= *x << 17;
+                    from_server += *amplitude * ((*x >> 11) as f64 / (1u64 << 53) as f64 - 0.5);
+                }
+            }
             for x in self.net.down(from_server) {
                 self.up.push(self.client.step(x));
             }
@@ -1662,6 +1769,48 @@ mod tests {
         assert!(says_k56(&plain));
         plain.frequency_offset = Some(0.04);
         assert!(!says_k56(&plain));
+    }
+
+    #[test]
+    fn the_server_does_not_train_on_its_own_echo() {
+        // A CX93001 calling through an ATA: the server heard its R1 and
+        // TRN1A come back 14 dB down, 75 ms late, took the turn in them for
+        // the client's S-bar and failed "did not train" 0.46 s into phase 3.
+        let mut call = Call::new(Network::new(Law::Mu, FS).with_delay(0.010, FS).with_noise(1e-5)).with_echo(14.0, 0.075);
+        call.connect();
+        let server::Status::Connected { downstream, .. } = call.server.status() else { unreachable!() };
+        assert!(downstream >= 32_000, "downstream {downstream}");
+    }
+
+    /// The CX93001 through an ATA: the client's own transmit swamps its
+    /// receiver for some seconds just as the server's one MP goes by, and
+    /// the client hunted for an MP that never came until the start-up's
+    /// limit, its receiver taught wrong by the noise. The server sends
+    /// TRN2B and MP again while the client's MP still says it has not read
+    /// ours; the client's receiver holds through the noise and learns, until
+    /// the MP is in, only from symbols sure to be on a level.
+    fn an_mp_lost_to_noise_goes_again(amplitude: f64, secs: f64) {
+        let mut call = Call::new(Network::new(Law::Mu, FS).with_delay(0.010, FS).with_noise(1e-5));
+        call.burst = Some(((secs * 8000.0) as u64, amplitude, None, 0x9e37_79b9_7f4a_7c15));
+        call.connect();
+        let notes = call.server.take_notes();
+        assert!(notes.iter().any(|n| n.contains("TRN2B and MP again")), "the first MP was not lost: {notes:?}");
+        let server::Status::Connected { downstream, upstream } = call.server.status() else { unreachable!() };
+        assert_eq!(call.client.status(), Status::Connected { downstream, upstream });
+        assert_eq!(call.client.bad_frames, 0);
+        call.carries(20_000);
+    }
+
+    #[test]
+    fn a_lost_mp_goes_again() {
+        an_mp_lost_to_noise_goes_again(0.1, 2.5);
+    }
+
+    /// As long as the CX93001's noise lasted: every MP until it ends is
+    /// lost too, and the one after it is read.
+    #[test]
+    fn the_mp_goes_again_until_a_long_burst_ends() {
+        an_mp_lost_to_noise_goes_again(0.07, 12.0);
     }
 
     #[test]

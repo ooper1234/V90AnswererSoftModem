@@ -195,6 +195,12 @@ pub(crate) const TONE_B_FLOOR: f64 = 0.5;
 /// No part of phase 2 takes this long, round trips and all.
 const GIVE_UP: f64 = 20.0;
 
+/// 11.2.2.2.1: tone B, for an answer modem still without INFO0c, is a tone
+/// held longer than a whole INFO0 (45 bits at 600 bit/s, 75 ms). Runs of
+/// zeros inside INFO0c itself are a steady tone for a while, and taking one
+/// of those for tone B repeated INFO0a in the middle of a good INFO0c.
+const INFO0_TONE_B: f64 = 0.100;
+
 /// Where phase 2 has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -369,6 +375,8 @@ pub struct Modem {
     info1a: Option<Info1a>,
     /// Times a timeout of 11.2.2 was taken instead of the signal it waited for.
     recoveries: u32,
+    /// Where tone B began, after this end's INFO0 or a retrain's silence.
+    tone_b_from: Option<u64>,
     info1_repeats: u8,
     recovery_tone_held: u64,
     /// Set when the failure is one to retrain from.
@@ -468,6 +476,7 @@ impl Modem {
             info1c: None,
             info1a: None,
             recoveries: 0,
+            tone_b_from: None,
             info1_repeats: 0,
             recovery_tone_held: 0,
             retrain_instead: false,
@@ -635,6 +644,15 @@ impl Modem {
             let count = &mut self.unanswered[info1a.answer_to_call.index() as usize];
             *count = count.saturating_add(1);
         }
+    }
+
+    /// The answer modem's time from this end's tone B starting to its tone A
+    /// reversal, as the line delays left it: its reversal's arrival less tone
+    /// B's start less the round trip. For diagnosis only: the U.S. Robotics
+    /// Sportster's reads 0.099 s in this end's clock (0.087-0.090 s on the line).
+    pub fn far_turn(&self) -> Option<f64> {
+        let (first, from, rt) = (self.first_reversal_at?, self.tone_b_from?, self.round_trip?);
+        Some((first as f64 - from as f64 - rt as f64) / self.fs)
     }
 
     /// Ask for V.34 in INFO1a from now on, even of a V.90 digital modem
@@ -1020,6 +1038,10 @@ impl Modem {
         if self.tone_at == Some(self.now) {
             self.tone_at = None;
             self.start_tone();
+            // A retrain's phase 2 has no INFO0: its tone B starts here.
+            if self.stage == Stage::CallFirstReversal {
+                self.tone_b_from = Some(self.now);
+            }
             // The stage's own clock -- tone A's 50 ms before its reversal --
             // starts with the tone.
             self.since = self.now;
@@ -1302,6 +1324,11 @@ impl Modem {
         let now = self.now;
         match self.stage {
             Stage::CallInfo0 => {
+                if self.tx.pending() > 0 {
+                    self.tone_b_from = None;
+                } else if self.tone_b_from.is_none() {
+                    self.tone_b_from = Some(now);
+                }
                 // 11.2.1.1.2: INFO0a received, and INFO0c gone, so on to the
                 // reversals.
                 if self.far.is_some() && self.tx.pending() == 0 {
@@ -1468,6 +1495,20 @@ impl Modem {
             Stage::AnswerInfo0 => {
                 if self.far.is_some() && self.tx.pending() == 0 {
                     self.enter(Stage::AnswerAwaitTone);
+                } else if self.far.is_none() && self.tx.pending() == 0
+                    && self.presence.stood(self.ms(INFO0_TONE_B))
+                {
+                    // 11.2.2.2.1: "If ... the answer modem detects Tone B
+                    // before correctly receiving INFO0c ... the modem shall
+                    // repeatedly send INFO0a", back to back, and 11.2.2.1.1
+                    // has the call modem answer repeated INFO0a by repeatedly
+                    // sending INFO0c. A call modem sends INFO0c once; one
+                    // damaged on the way (2026-12-20 call 31, an 11 ms gap in
+                    // the audio) had left both ends on their tones for the
+                    // twenty seconds.
+                    self.recoveries += 1;
+                    let bits = self.info0_bits();
+                    self.tx.send(&bits);
                 }
             }
             Stage::AnswerAwaitTone => {
@@ -2423,6 +2464,64 @@ mod tests {
     /// modem got, INFO0a repeated before the round trip is known means its
     /// INFO0c was lost: send it again, acknowledged, and start the reversals
     /// over.
+    /// 11.2.2.2.1 and 11.2.2.1.1 end to end (2026-12-20 call 31): 11 ms of
+    /// the call modem's first INFO0c is lost on the way. The answer modem,
+    /// hearing tone B and no INFO0c, repeats INFO0a; the call modem answers
+    /// repeated INFO0a with INFO0c again, and phase 2 goes on to L1/L2.
+    #[test]
+    fn a_damaged_first_info0c_is_sent_again_and_phase_2_goes_on() {
+        let one_way = 0.3;
+        let mut line = Line::new(one_way, 10.0, f64::INFINITY, 50.0);
+        let mut caller = Modem::new(Role::Call, FS);
+        let mut answerer = Modem::new(Role::Answer, FS);
+        let (mut first_out, mut n) = (None, 0usize);
+        for _ in 0..(6.0 * FS) as usize {
+            let at_call = line.to_call.pop_front().unwrap() + line.noise();
+            let mut at_answer = line.to_answer.pop_front().unwrap() + line.noise();
+            if let Some(f) = first_out {
+                let gap = f + ((one_way + 0.040) * FS) as usize;
+                if (gap..gap + (0.011 * FS) as usize).contains(&n) { at_answer = 0.0; }
+            }
+            let from_call = caller.step(at_call);
+            let from_answer = answerer.step(at_answer);
+            if first_out.is_none() && from_call.abs() > 1e-6 { first_out = Some(n); }
+            line.to_answer.push_back(from_call * line.loss);
+            line.to_call.push_back(from_answer * line.loss);
+            n += 1;
+            if caller.status() != Status::Running && answerer.status() != Status::Running { break; }
+        }
+        assert!(answerer.recoveries() >= 1, "INFO0a never repeated (the gap missed INFO0c?)");
+        assert!(answerer.far_capabilities().is_some(), "INFO0c never came again");
+        assert!(answerer.status() == Status::Done && caller.status() == Status::Done,
+            "phase 2 did not finish: {:?} / {:?}", answerer.status(), caller.status());
+    }
+
+    /// 11.2.2.2.1 (2026-12-20 call 31): the call modem's one INFO0c was
+    /// damaged on the way and it went on to tone A. The answer modem sends
+    /// INFO0a again rather than wait out the twenty seconds, and the INFO0c
+    /// that answers it carries phase 2 on.
+    #[test]
+    fn an_answer_modem_without_info0c_sends_info0a_again() {
+        let mut m = Modem::new(Role::Answer, FS);
+        let mut far = dpsk::Transmitter::new(Side::Call, FS);
+        // Tone A alone: its INFO0c was lost.
+        far.send(&[]);
+        for _ in 0..(3.0 * FS) as usize {
+            m.step(0.3 * far.next_sample());
+        }
+        assert_eq!(m.stage, Stage::AnswerInfo0);
+        assert!(m.recoveries() >= 1, "INFO0a never went again");
+        assert!(m.status() == Status::Running, "phase 2 gave up");
+        let mut info0c = Info0::default();
+        info0c.acknowledge = true;
+        far.send(&info0c.to_bits());
+        for _ in 0..(1.0 * FS) as usize {
+            m.step(0.3 * far.next_sample());
+        }
+        assert!(m.far_capabilities().is_some(), "the repeated INFO0c went unheard");
+        assert_ne!(m.stage, Stage::AnswerInfo0, "still waiting for INFO0c");
+    }
+
     #[test]
     fn a_call_modem_hearing_info0a_repeated_while_ranging_sends_info0c_again() {
         let mut m = Modem::new(Role::Call, FS);

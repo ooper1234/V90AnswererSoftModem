@@ -115,6 +115,8 @@ const STEP: f64 = 0.004;
 
 /// Timing loop gains, a symbol at a time.
 const TIMING_GAIN: f64 = 0.004;
+/// Symbols the gate's measure of the line's noise is averaged over.
+const QUIET_SYMBOLS: f64 = 256.0;
 const DRIFT_GAIN: f64 = 2e-6;
 
 /// Symbols the decisions' recent error is judged over, and how many times
@@ -128,6 +130,14 @@ const FOUND_AT: f64 = 2.0;
 /// Symbols of holding still after which the errors are the line's own: half
 /// a second, where a slip's burst is gone in a few tens of milliseconds.
 const HELD_AT_MOST: u32 = 4000;
+/// The same while this end's own sending is the noise: known symbols are
+/// held through two seconds of it. Less, and noise before TRN2B walked the
+/// clock off; with no limit, a retrain's TRN2A that was rightly worse than
+/// the receiver had settled to was never taken.
+/// Above this share of outputs nearest one of a gated slicer's own levels,
+/// the line carries those levels and nothing else (see `Slicer::Gated`).
+const GATE_OWN: f64 = 0.15;
+const HELD_THROUGH_AT_MOST: u32 = 16_000;
 
 /// Symbols between looks at where the equaliser's weight has got to, and how
 /// much of its movement goes into the clock's rate.
@@ -159,6 +169,10 @@ pub enum Slicer {
     /// The nearest of each data frame interval's signed levels, largest
     /// first: phase 4 and data mode.
     Levels(Box<[Vec<f64>; INTERVALS]>),
+    /// The same, learnt from only where a symbol sits on one of them: a far
+    /// end's training awaited through noise or another stretch's symbols,
+    /// which the nearest level would teach the loops wrong.
+    Gated(Box<[Vec<f64>; INTERVALS]>),
     /// Nothing to learn from.
     Free,
 }
@@ -180,9 +194,25 @@ impl Slicer {
             }
             Self::Binary(level) => Some(if y < 0.0 { -*level } else { *level }),
             Self::Levels(levels) => nearest(&levels[interval], y),
+            Self::Gated(levels) => on_level(&levels[interval], y).map(|(l, _)| l),
             Self::Free => None,
         }
     }
+}
+
+/// The nearest of `levels` to `y`, where `y` is within a quarter of the
+/// way to the next nearest, and how far that next nearest is.
+fn on_level(levels: &[f64], y: f64) -> Option<(f64, f64)> {
+    let (mut best, mut first, mut second) = (None, f64::INFINITY, f64::INFINITY);
+    for &l in levels {
+        let d = (l - y).abs();
+        if d < first {
+            (second, first, best) = (first, d, Some(l));
+        } else if d < second {
+            second = d;
+        }
+    }
+    best.filter(|_| first * 3.0 < second).map(|l| (l, second))
 }
 
 /// The nearest of `levels`, sorted either way, to `y`.
@@ -572,6 +602,28 @@ pub struct Receiver {
     slope: f64,
     /// Mean squared error of the decisions, and what training left.
     error: f64,
+    /// The least `error` has been since training, and what it was when a
+    /// gated slicer was set: the noise the gate allows for, from before
+    /// whatever noise the gate is there for began.
+    least_error: f64,
+    gate_floor: f64,
+    /// Mean squared distance of the output from the nearest codeword while
+    /// gated.
+    hunt_noise: f64,
+    /// Whether a burst of bad decisions on a gated slicer is held through
+    /// however long it lasts: never taken for the line got worse. Known
+    /// symbols still are, after `HELD_THROUGH_AT_MOST`.
+    hold_through: bool,
+    /// What a gated slicer feeds back for a symbol it did not decide:
+    /// the nearest of these, when set, or of its own levels.
+    gate_feed: Option<Box<[Vec<f64>; INTERVALS]>>,
+    /// How many of the outputs lately were nearest one of the gate's own
+    /// levels, of all those it feeds back.
+    gate_own: f64,
+    /// The equaliser as [`Self::keep`] left it: taps, feedback, drift; and
+    /// whether the decisions have gone bad since for longer than a slip.
+    kept: Option<(Vec<f64>, Vec<f64>, f64)>,
+    lost_since_kept: bool,
     trained_snr: f64,
     inverted: bool,
     /// Everything the timing loop has moved the clock by, in line samples.
@@ -640,6 +692,14 @@ impl Receiver {
             slicer: Slicer::Free,
             slope: 1.0,
             error: 1.0,
+            least_error: 1.0,
+            gate_floor: 1.0,
+            hunt_noise: 1.0,
+            hold_through: false,
+            gate_feed: None,
+            gate_own: 0.0,
+            kept: None,
+            lost_since_kept: false,
             trained_snr: 0.0,
             inverted: false,
             timed: 0.0,
@@ -685,7 +745,49 @@ impl Receiver {
 
     /// What the loops learn from from here on, forgetting what the last one
     /// made of the errors.
+    /// Hold the loops through noise for as long as it lasts, or go back to
+    /// taking a long enough burst of it for the line now: for while this
+    /// end's own sending is what is noisy, and the line has not changed.
+    /// What a gated slicer feeds back for the symbols it did not decide:
+    /// the nearest of `levels`, a wider set than it learns from.
+    pub fn feed_gate(&mut self, levels: Option<Box<[Vec<f64>; INTERVALS]>>) {
+        self.gate_feed = levels;
+    }
+
+    pub fn hold_through_noise(&mut self, on: bool) {
+        self.hold_through = on;
+    }
+
+    /// Keep the equaliser as it is, for [`Self::restore`]: before a stretch
+    /// it may learn only noise from.
+    pub fn keep(&mut self) {
+        self.kept = Some((self.taps.clone(), self.feedback.clone(), self.drift));
+        self.lost_since_kept = false;
+    }
+
+    /// Put back the equaliser [`Self::keep`] kept, if the decisions have
+    /// gone bad since: what was learnt since on a clean line is worth more
+    /// than what it was (46000 bit/s missed it). The sampling stays where
+    /// the timing loop has it: what it moved since is mostly the far clock.
+    pub fn restore(&mut self) {
+        let kept = self.kept.take();
+        if !self.lost_since_kept {
+            return;
+        }
+        if let Some((taps, feedback, drift)) = kept {
+            self.taps = taps;
+            self.feedback = feedback;
+            self.drift = drift;
+        }
+    }
+
     pub fn set_slicer(&mut self, slicer: Slicer) {
+        if matches!(slicer, Slicer::Gated(_)) {
+            self.gate_floor = self.least_error;
+            self.hunt_noise = self.least_error;
+            // It is set as TRN2B begins.
+            self.gate_own = 1.0;
+        }
         self.slicer = slicer;
         self.recent.clear();
         self.settled = 0.0;
@@ -1041,6 +1143,7 @@ impl Receiver {
                 let known = self.trn1d(base + TRAIN_TO - FEEDBACK, base + TRAIN_TO);
                 self.past = known.into_iter().rev().collect();
                 self.error = solution.mse;
+                self.least_error = solution.mse;
                 self.next_half = solution.origin + 2 * TRAIN_TO as u64;
                 self.next_symbol = (base + TRAIN_TO) as u64;
                 self.slicer = Slicer::Binary(ucode::level(self.law, self.uinfo));
@@ -1180,6 +1283,42 @@ impl Receiver {
         let rate: f64 = self.taps.iter().enumerate().map(|(i, w)| w * 0.5 * (wide[i + 2] - wide[i])).sum();
         let interval = ((index + self.frame_offset) % INTERVALS as u64) as usize;
         let mut decided = self.slicer.decide(y, interval, index);
+        if let Slicer::Gated(levels) = &self.slicer {
+            // Whatever was sent was a codeword: how far the output is from
+            // the nearest says how noisy the line is now, levels or no. With
+            // it well over what training left, nothing is learnt: noise over
+            // the levels' spacing lands near a wrong one as often as the
+            // right one, and its lessons add up. (It reads low then, too:
+            // no output is further than half a codeword's step from one.)
+            // Otherwise a decision is learnt from with the next level four
+            // times that noise away and the output within three of it.
+            let off = y - self.nearest_codeword(y);
+            self.hunt_noise += (off * off - self.hunt_noise) / QUIET_SYMBOLS;
+            let quiet = self.hunt_noise < 16.0 * self.gate_floor;
+            let noise = self.hunt_noise.max(self.gate_floor);
+            // Read against the wider set when there is one -- TRN2B's
+            // levels and the data's -- and learnt from only when it is one
+            // of the gate's own: an output nearest a data level is not
+            // TRN2B's, and TRN2B's levels alone would call a noisy one the
+            // nearest of them.
+            // The server's TRN2B, or its data (it may have gone on to data
+            // before this end read its MP): outputs nearest one of TRN2B's
+            // levels among all of them say which -- nearly all on TRN2B,
+            // under a tenth on data at 54000. On TRN2B a noisy output is
+            // learnt on TRN2B's levels, the nearest data level or not: no
+            // data was sent, and that noise is the CX93001's. On data only
+            // an output nearest one of them is: a data level beside a TRN2B
+            // one taken for it pulled the gain a codeword's step down.
+            let all = self.gate_feed.as_ref().unwrap_or(levels);
+            let own = nearest(&all[interval], y).is_some_and(|l| levels[interval].contains(&l));
+            self.gate_own += (f64::from(u8::from(own)) - self.gate_own) / QUIET_SYMBOLS;
+            let read_on = if self.gate_own > GATE_OWN { &levels[interval] } else { &all[interval] };
+            let sure = quiet
+                && on_level(read_on, y).filter(|(l, _)| levels[interval].contains(l)).is_some_and(|(l, second)| {
+                    second * second > 16.0 * noise && (y - l).powi(2) < 9.0 * noise
+                });
+            decided = if sure { nearest(&levels[interval], y) } else { None };
+        }
         if let (Some(sent), Slicer::Known { .. }) = (decided, &self.slicer) {
             // A known symbol the route moved onto the codeword next to it -- a
             // robbed bit does, to every other one in its interval -- arrived
@@ -1243,6 +1382,9 @@ impl Receiver {
             self.timed -= TIMING_GAIN * late * self.half;
             self.drift = (self.drift - DRIFT_GAIN * late).clamp(-0.002, 0.002);
             self.error += 0.002 * (e * e - self.error);
+            if !matches!(self.slicer, Slicer::Gated(_)) {
+                self.least_error = self.least_error.min(self.error);
+            }
         }
         if index.is_multiple_of(CENTRE_EVERY) && decided.is_some() {
             self.hold_centre();
@@ -1253,6 +1395,15 @@ impl Receiver {
         // than an output with all its noise.
         let fed = match (decided, &self.slicer) {
             (Some(target), _) => target,
+            // A gated slicer's symbol not learnt from is still one of its
+            // levels: the nearest of them goes back, as a level slicer's
+            // does. The nearest codeword of any size, at 13 dB, fed back
+            // ever larger ones, and the output stuck at full scale.
+            // The levels it reads on: TRN2B's on TRN2B, all on data.
+            (None, Slicer::Gated(levels)) => {
+                let all = self.gate_feed.as_ref().unwrap_or(levels);
+                nearest(if self.gate_own > GATE_OWN { &levels[interval] } else { &all[interval] }, y).unwrap_or(0.0)
+            }
             (None, Slicer::Known { .. } | Slicer::Free) => self.nearest_codeword(y),
             (None, _) => y,
         };
@@ -1296,7 +1447,10 @@ impl Receiver {
             self.heard.push_back(Heard::Found);
         } else if self.lost {
             self.held += 1;
-            if self.held > HELD_AT_MOST {
+            // Held longer than a slip lasts: noise, not a slip.
+            self.lost_since_kept |= self.held > HELD_AT_MOST;
+            let most = if self.hold_through { HELD_THROUGH_AT_MOST } else { HELD_AT_MOST };
+            if self.held > most && !(self.hold_through && matches!(self.slicer, Slicer::Gated(_))) {
                 // Not a slip: the line has got worse, and this is it now.
                 self.lost = false;
                 self.settled = recent;

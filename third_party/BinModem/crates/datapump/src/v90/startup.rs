@@ -468,6 +468,7 @@ impl Digital {
             phase2_gain,
             failed_starts: 0,
             pcm_failed: 0,
+
             attempt_connected: false,
             last_failure: None,
             notes: Vec::new(),
@@ -826,6 +827,9 @@ impl Digital {
 
     /// Full DIL collection window for the digital answerer's echo estimator.
     pub fn echo_training_window(&self) -> bool {
+        if let Some(k) = self.k56.as_ref() {
+            return k.far_end_silent();
+        }
         self.v90.as_ref().map_or_else(|| self.v34.far_end_silent(), |m| m.echo_training_window()
             || (self.v34.phase2().v92_negotiated() && m.quick_echo_training_window()))
     }
@@ -833,6 +837,9 @@ impl Digital {
     /// Received peer silence, distinct from beginning DIL transmission.
     /// Preserve earlier transmit references without fitting the peer's Ja.
     pub fn echo_training_settled(&self) -> bool {
+        if let Some(k) = self.k56.as_ref() {
+            return k.far_end_quiet();
+        }
         self.v90.as_ref().map_or_else(|| self.v34.far_end_quiet(), |m|
             m.far_end_silent() || (self.v34.phase2().v92_negotiated() && m.quick_echo_training_window()))
     }
@@ -1041,6 +1048,9 @@ impl Digital {
                 // The fresh INFO1a selected V.34. An earlier V.90 timeout
                 // does not describe this training engine or its later retries.
                 self.last_failure = None;
+            }
+            if let Some(turn) = p2.far_turn() {
+                self.notes.push(format!("phase 2: far end's turn {turn:.3} s, round trip {:.3} s", p2.round_trip().unwrap_or(0.0)));
             }
             self.notes.push(format!(
                 "phase 2 selected {} (INFO1c={}, far capabilities={:?})",
