@@ -64,9 +64,31 @@ RUN apk add --no-cache bash python3 curl iproute2 coreutils gawk grep sed tar \
  && (docker compose version >/dev/null 2>&1 || apk add --no-cache docker-cli-compose)
 `
 
+// The Release's version, set by build.sh (-X main.version=v1.0.1).
+var version = "dev"
+
+// The commands setup.sh takes after its questions are done.
+var commands = map[string]string{
+	"status":    "is it running? recent calls, and how to connect",
+	"logs":      "watch the server work (Ctrl-C stops watching)",
+	"restart":   "restart it",
+	"stop":      "stop answering calls",
+	"uninstall": "remove its containers and images (settings stay)",
+}
+
+var commandOrder = []string{"status", "logs", "restart", "stop", "uninstall"}
+
 var (
 	dryRun bool
 	paused = true
+	// Where this program is, to tell the person how to run it again.
+	selfPath = func() string {
+		if p, err := os.Executable(); err == nil {
+			return p
+		}
+		return os.Args[0]
+	}()
+	stepN, stepTotal int
 	// This program's own file name, as the person who ran it knows it
 	// (a Release may call it Windows_Install.exe).
 	self = filepath.Base(os.Args[0])
@@ -74,11 +96,25 @@ var (
 
 func usage() {
 	w := flag.CommandLine.Output()
-	fmt.Fprintf(w, "Usage: %s [options] [command]\n\n", self)
-	fmt.Fprintf(w, "With no command: download or update the V.90 modem server and run its setup.\n")
-	fmt.Fprintf(w, "Commands (the same as ./setup.sh): status, logs, restart, stop, uninstall\n\n")
-	fmt.Fprintf(w, "Options:\n")
+	fmt.Fprintf(w, "V.90 modem server installer for Windows (%s)\n\n", version)
+	fmt.Fprintf(w, "  %s %-10s %s\n", self, "", "install, update, or change settings")
+	for _, c := range commandOrder {
+		fmt.Fprintf(w, "  %s %-10s %s\n", self, c, commands[c])
+	}
+	fmt.Fprintf(w, "\nOptions (before the command):\n")
 	flag.PrintDefaults()
+}
+
+// How to run this program again from a Command Prompt, path and all.
+func runAgain(cmd string) string {
+	p := selfPath
+	if strings.ContainsAny(p, " &()") {
+		p = `"` + p + `"`
+	}
+	if cmd != "" {
+		p += " " + cmd
+	}
+	return p
 }
 
 func main() {
@@ -93,7 +129,19 @@ func main() {
 	paused = !*noPause
 	args := flag.Args()
 
-	title("V.90 modem server setup for Windows")
+	title(fmt.Sprintf("V.90 modem server setup for Windows (%s)", version))
+	if len(args) > 0 {
+		if args[0] == "help" {
+			flag.Usage()
+			finish(0)
+		}
+		if _, known := commands[args[0]]; !known {
+			fail(fmt.Sprintf("%q is not a command this program knows.", args[0]))
+			fmt.Println()
+			flag.Usage()
+			finish(2)
+		}
+	}
 	err := run(*dir, *branch, *noUpdate, args)
 	if err != nil {
 		fmt.Println()
@@ -112,12 +160,30 @@ func run(dir, branch string, noUpdate bool, args []string) error {
 		return err
 	}
 	setupOnly := len(args) == 0
+	stepTotal = 5
+	if setupOnly {
+		stepTotal = 6
+		info("This puts a dial-up modem server on this PC:")
+		info("  - checks Docker Desktop (it runs the server) and its settings")
+		info("  - downloads the server into " + dir)
+		info("  - asks a few questions about your setup (a few minutes)")
+		info("  - builds and starts the server")
+		info("")
+		info("You need an internet connection and several GB of free disk space.")
+		info("To install somewhere else, close this window and run from a Command Prompt:")
+		info("  " + runAgain(`--dir D:\V90`))
+		if !dryRun {
+			fmt.Print("\n  Press Enter to start (or close this window to cancel). ")
+			_, _ = stdin.ReadString('\n')
+		}
+	}
 
 	step("Docker Desktop")
 	if err := ensureDocker(); err != nil {
 		return err
 	}
 	if setupOnly {
+		step("Docker Desktop's host networking")
 		if err := checkHostNetworking(); err != nil {
 			return err
 		}
@@ -139,25 +205,39 @@ func run(dir, branch string, noUpdate bool, args []string) error {
 		}
 	}
 
-	step("This PC on the network")
+	step("Finding this PC's network address")
 	lanIP, lanNet := lanAddress()
 	if lanIP == "" {
-		warn("Could not find this PC's LAN address; setup will ask for it.")
+		warn("Could not find this PC's network address; the setup will ask for it.")
 	} else {
-		info(fmt.Sprintf("LAN address %s (network %s)", lanIP, lanNet))
+		ok(fmt.Sprintf("This PC is %s on the network %s", lanIP, lanNet))
 	}
 
-	step("Setup helper")
+	step("Preparing the setup helper")
 	if err := buildHelper(); err != nil {
 		return err
 	}
 
-	step("Running setup.sh")
 	if setupOnly {
-		info("Windows Firewall may ask about Docker Desktop: allow it on private networks,")
-		info("so the ATA and SIP provider can reach the server.")
+		step("Questions, then building and starting the server")
+		info("If Windows Firewall asks about Docker Desktop, tick \"Private networks\" and")
+		info("click Allow, so your ATA and SIP provider can reach the server.")
+	} else {
+		step("Running: " + args[0])
 	}
-	return runSetup(dir, lanIP, lanNet, args)
+	if err := runSetup(dir, lanIP, lanNet, args); err != nil {
+		return err
+	}
+	if setupOnly && !dryRun {
+		fmt.Println()
+		info("Later, to check on or control the server, open a Command Prompt and run:")
+		for _, c := range commandOrder {
+			info("  " + runAgain(c))
+			info("      " + commands[c])
+		}
+		info("Running " + self + " again (double-click) changes settings or updates it.")
+	}
+	return nil
 }
 
 // --- Docker Desktop ---------------------------------------------------------
@@ -172,11 +252,16 @@ func ensureDocker() error {
 				"--accept-package-agreements", "--accept-source-agreements"); err != nil {
 				return fmt.Errorf("winget could not install Docker Desktop: %v", err)
 			}
-			info("Docker Desktop is installed. Start it (and sign out and in again if")
-			info("Windows asks you to), turn on host networking, then run " + self + " again.")
-			return fmt.Errorf("run %s again once Docker Desktop has started", self)
+			info("")
+			info("Docker Desktop is installed. Next:")
+			info("  1. If Windows asks you to restart or sign out, do that.")
+			info("  2. Open Docker Desktop from the Start menu and accept its terms.")
+			info("  3. Run " + self + " again: it carries on from here.")
+			return fmt.Errorf("Docker Desktop was just installed; run %s again once it has started", self)
 		}
-		return fmt.Errorf("install Docker Desktop, then run %s again", self)
+		info("Install Docker Desktop from that page (the default options are fine),")
+		info("open it once, then run " + self + " again.")
+		return fmt.Errorf("Docker Desktop is needed")
 	}
 	if dryRun {
 		info("(dry run) would check: docker info")
@@ -189,18 +274,26 @@ func ensureDocker() error {
 		} else {
 			info("Docker is not running. Start Docker Desktop.")
 		}
-		info("Waiting for Docker to be ready (up to 3 minutes)...")
+		fmt.Print("  Waiting for Docker to be ready (up to 3 minutes)")
 		deadline := time.Now().Add(3 * time.Minute)
 		for !dockerUp() {
 			if time.Now().After(deadline) {
-				return fmt.Errorf("Docker did not start; open Docker Desktop, wait until it says it is running, then run %s again", self)
+				fmt.Println()
+				warn("Docker is still not ready.")
+				info("Open Docker Desktop and wait until it says \"Engine running\".")
+				if !askYes("Is it running now? (Enter checks again)", true) || !dockerUp() {
+					return fmt.Errorf("Docker did not start; open Docker Desktop, wait until it is running, then run %s again", self)
+				}
+				break
 			}
+			fmt.Print(".")
 			time.Sleep(3 * time.Second)
 		}
+		fmt.Println()
 	}
 	out, _ := exec.Command("docker", "info", "--format", "{{.OSType}}").Output()
 	if strings.TrimSpace(string(out)) != "linux" {
-		return fmt.Errorf("Docker Desktop is set to Windows containers; right-click its tray icon, choose \"Switch to Linux containers...\", then run %s again", self)
+		return fmt.Errorf("Docker Desktop is set to Windows containers. Right-click the whale icon by the clock, choose \"Switch to Linux containers...\", then run %s again", self)
 	}
 	if exec.Command("docker", "compose", "version").Run() != nil {
 		return fmt.Errorf("Docker Compose is missing; update Docker Desktop, then run %s again", self)
@@ -221,11 +314,40 @@ func checkHostNetworking() error {
 		info(fmt.Sprintf("(dry run) would check host networking with a listener on port %d", probePort))
 		return nil
 	}
+	for {
+		reached, err := hostNetworkingWorks()
+		if err != nil {
+			return err
+		}
+		if reached {
+			ok("Host networking is on")
+			return nil
+		}
+		warn("Docker Desktop's \"host networking\" setting is off. The server needs it so")
+		warn("your ATA and SIP provider can reach it. To turn it on:")
+		info("  1. Open Docker Desktop and click the gear icon (Settings) at the top.")
+		info("  2. Go to Resources, then Network.")
+		info("  3. Tick \"Enable host networking\" and click \"Apply & restart\".")
+		info("     (No such box? Update Docker Desktop: it needs version 4.34 or later.)")
+		if !askYes("Done? Press Enter to check again (n stops)", true) {
+			return errors.New("host networking is not on")
+		}
+		fmt.Print("  Waiting for Docker to come back")
+		for i := 0; i < 60 && !dockerUp(); i++ {
+			fmt.Print(".")
+			time.Sleep(3 * time.Second)
+		}
+		fmt.Println()
+	}
+}
+
+// hostNetworkingWorks: whether a host-network container's port reaches Windows.
+func hostNetworkingWorks() (bool, error) {
 	name := fmt.Sprintf("v90-netcheck-%d", os.Getpid())
 	start := exec.Command("docker", "run", "-d", "--rm", "--name", name, "--network", "host",
 		"busybox:1.36.1", "sh", "-c", fmt.Sprintf("echo ok | nc -l -p %d", probePort))
 	if out, err := start.CombinedOutput(); err != nil {
-		return fmt.Errorf("could not start a test container: %v\n%s", err, out)
+		return false, fmt.Errorf("could not start a test container (is the internet connection up?): %v\n%s", err, out)
 	}
 	defer exec.Command("docker", "rm", "-f", name).Run()
 	reached := false
@@ -240,16 +362,7 @@ func checkHostNetworking() error {
 			c.Close()
 		}
 	}
-	if !reached {
-		warn("Docker Desktop's host networking is off.")
-		info("The server's containers use host networking, so phones and SIP providers")
-		info("can reach them. Turn it on in Docker Desktop:")
-		info("  Settings > Resources > Network > \"Enable host networking\" (Docker Desktop 4.34 or later)")
-		info("then Apply & restart, and run " + self + " again.")
-		return errors.New("host networking is not on")
-	}
-	ok("Host networking reaches Windows")
-	return nil
+	return reached, nil
 }
 
 // --- the code ----------------------------------------------------------------
@@ -263,7 +376,9 @@ func fetchCode(dir, branch string) error {
 				{"-C", dir, "-c", "core.autocrlf=false", "merge", "--ff-only", "--quiet", "FETCH_HEAD"},
 			} {
 				if err := command("git", a...); err != nil {
-					return fmt.Errorf("could not update %s with git (local changes?): %v", dir, err)
+					return fmt.Errorf("could not update %s with git (%v), most often because files there were edited.\n"+
+						"       Put the edits aside (git stash, in that folder) and run this again, or install\n"+
+						"       into a new folder: %s", dir, err, runAgain(`--dir C:\V90-new`))
 				}
 			}
 			ok("Up to date")
@@ -272,7 +387,8 @@ func fetchCode(dir, branch string) error {
 	}
 	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
 		if _, err := os.Stat(filepath.Join(dir, "setup.sh")); err != nil {
-			return fmt.Errorf("%s is not empty and is not the server; choose another folder with --dir", dir)
+			return fmt.Errorf("%s already has other files in it, so nothing was put there.\n"+
+				"       Choose an empty or new folder, from a Command Prompt: %s", dir, runAgain(`--dir C:\V90`))
 		}
 		info("Updating " + dir + " (your saved answers are kept)")
 	} else {
@@ -299,13 +415,36 @@ func download(url string) ([]byte, error) {
 	client := &http.Client{Timeout: 10 * time.Minute}
 	resp, err := client.Get(url)
 	if err != nil {
-		return nil, fmt.Errorf("download failed: %v", err)
+		return nil, fmt.Errorf("the download failed (%v); check the internet connection and run %s again", err, self)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("download failed: %s (%s)", resp.Status, url)
 	}
-	return io.ReadAll(resp.Body)
+	pr := &progress{r: resp.Body}
+	data, err := io.ReadAll(pr)
+	fmt.Printf("\r  Downloaded %.1f MB              \n", float64(pr.n)/1e6)
+	if err != nil {
+		return nil, fmt.Errorf("the download stopped part way (%v); check the internet connection and run %s again", err, self)
+	}
+	return data, nil
+}
+
+// progress shows how much of a download has arrived.
+type progress struct {
+	r     io.Reader
+	n     int64
+	shown int64
+}
+
+func (p *progress) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.n += int64(n)
+	if p.n-p.shown >= 1<<20 {
+		p.shown = p.n
+		fmt.Printf("\r  Downloading... %.1f MB", float64(p.n)/1e6)
+	}
+	return n, err
 }
 
 // The zip's one top folder goes into dir, byte for byte (Linux line endings
@@ -457,7 +596,8 @@ func buildHelper() error {
 		ok("Ready")
 		return nil
 	}
-	info("Building it (once; a minute or two)...")
+	info("Preparing the small helper that runs the setup (first time only; a minute")
+	info("or two)...")
 	cmd := exec.Command("docker", "build", "-t", helperTag, "-")
 	cmd.Stdin = strings.NewReader(helperDockerfile)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -491,6 +631,8 @@ func runSetup(dir, lanIP, lanNet string, args []string) error {
 		"-e", "V90_LAN_IP=" + lanIP,
 		"-e", "V90_LAN_NET=" + lanNet,
 		"-e", "TERM=xterm-256color",
+		// What setup.sh tells the person to run: this program, not setup.sh.
+		"-e", "V90_SETUP_CMD=" + self,
 		helperTag, "bash", "./setup.sh"}
 	docker = append(docker, args...)
 	if dryRun {
@@ -498,7 +640,7 @@ func runSetup(dir, lanIP, lanNet string, args []string) error {
 		return nil
 	}
 	if err := command("docker", docker...); err != nil {
-		return fmt.Errorf("setup.sh stopped with an error (see above): %v", err)
+		return fmt.Errorf("the setup stopped with an error; the messages above say why (%v)", err)
 	}
 	return nil
 }
@@ -528,15 +670,23 @@ func askYes(q string, def bool) bool {
 }
 
 func title(s string) { fmt.Printf("\n== %s ==\n\n", s) }
-func step(s string)  { fmt.Printf("\n> %s\n", s) }
-func info(s string)  { fmt.Printf("  %s\n", s) }
-func ok(s string)    { fmt.Printf("  OK: %s\n", s) }
-func warn(s string)  { fmt.Printf("  ! %s\n", s) }
-func fail(s string)  { fmt.Printf("Error: %s\n", s) }
+func step(s string) {
+	stepN++
+	fmt.Printf("\n----------------------------------------------------------------------\n")
+	fmt.Printf("Step %d of %d: %s\n", stepN, stepTotal, s)
+}
+func info(s string) { fmt.Printf("  %s\n", s) }
+func ok(s string)   { fmt.Printf("  [OK] %s\n", s) }
+func warn(s string) { fmt.Printf("  [!] %s\n", s) }
+func fail(s string) { fmt.Printf("Error: %s\n", s) }
 
 func finish(code int) {
 	if paused {
-		fmt.Print("\nPress Enter to close.")
+		if code == 0 {
+			fmt.Print("\nFinished. Press Enter to close this window.")
+		} else {
+			fmt.Print("\nSomething needs fixing (see above). Press Enter to close this window.")
+		}
 		_, _ = stdin.ReadString('\n')
 	}
 	os.Exit(code)

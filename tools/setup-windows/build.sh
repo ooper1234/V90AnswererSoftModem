@@ -10,7 +10,7 @@ win="Windows_Install_V${ver#v}.exe"
 lin="Linux_Install_V${ver#v}.sh"
 rm -rf "$root/dist"; mkdir -p "$root/dist"
 cd "$here"
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$root/dist/$win" .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${ver}" -o "$root/dist/$win" .
 install -m 755 "$root/install.sh" "$root/dist/$lin"
 ( cd "$root/dist" && sha256sum "$win" "$lin" > SHA256SUMS )
 ls -l "$root/dist"

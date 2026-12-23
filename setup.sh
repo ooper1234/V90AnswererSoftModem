@@ -1,38 +1,76 @@
 #!/usr/bin/env bash
 # All-in-one setup for the V.90 modem server: Asterisk (with the patched
 # AudioSocket), the audio pacer, the modem answerer and (optionally) a fax
-# answerer on the same number, in Docker.
-#
-#   ./setup.sh             ask everything (modems and faxes, faxes only, or modems
-#                          only), write the configs, build and start; run again to
-#                          change answers, or to rebuild and start with the same ones
-#   ./setup.sh status      what is running, SIP registrations, recent calls and faxes
-#                          (--show-password also shows the ATA and PPP passwords)
-#   ./setup.sh logs        follow the logs (Ctrl-C to stop)
-#   ./setup.sh restart     restart the stack (and apply edited config files)
-#   ./setup.sh stop        stop the stack
-#   ./setup.sh uninstall   stop and remove the containers and images
-#
-# Answers are saved in deploy/generated/settings.env (readable only by you),
-# so running it again offers them as defaults.
+# answerer on the same number, in Docker. Run "./setup.sh help" for the
+# commands. Answers are saved in deploy/generated/settings.env (readable only
+# by you), so running it again offers them as defaults.
 
-set -euo pipefail
+set -Eeuo pipefail
 cd "$(dirname "$0")"
 ROOT=$PWD
 DEPLOY=$ROOT/deploy
 GEN=$DEPLOY/generated
 SETTINGS=$GEN/settings.env
 UUID=00000000-0000-0000-0000-000000000090
+# How the person runs this: the Windows installer runs it for them and says
+# what to type instead.
+CMD=${V90_SETUP_CMD:-./setup.sh}
 
-bold() { printf '\033[1m%s\033[0m\n' "$*"; }
+# Colours only on a terminal, and never with NO_COLOR set.
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_B=$'\033[1m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_G=$'\033[32m'; C_D=$'\033[2m'; C_0=$'\033[0m'
+else
+    C_B=; C_Y=; C_R=; C_G=; C_D=; C_0=
+fi
+bold() { printf '%s%s%s\n' "$C_B" "$*" "$C_0"; }
 info() { printf '  %s\n' "$*"; }
-warn() { printf '\033[33m! %s\033[0m\n' "$*"; }
-die()  { printf '\033[31mError: %s\033[0m\n' "$*" >&2; exit 1; }
+hint() { printf '  %s%s%s\n' "$C_D" "$*" "$C_0"; }
+good() { printf '  %s✓ %s%s\n' "$C_G" "$*" "$C_0"; }
+warn() { printf '%s! %s%s\n' "$C_Y" "$*" "$C_0"; }
+die()  { printf '%sError: %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
+
+# What has happened so far, for the messages when something stops it.
+STAGE=asking
+COMMAND=${1:-setup}
+on_interrupt() {
+    echo
+    [ "$COMMAND" = setup ] || exit 130
+    case $STAGE in
+        asking) warn "Stopped. Nothing was changed." ;;
+        *) warn "Stopped while $STAGE. Run $CMD again to finish: your answers are saved." ;;
+    esac
+    exit 130
+}
+on_error() {
+    local code=$? line=$1
+    echo
+    if [ "$COMMAND" != setup ]; then
+        warn "'$CMD $COMMAND' stopped unexpectedly (line $line of setup.sh, exit code $code)."
+        warn "$CMD logs may show why."
+        exit "$code"
+    fi
+    warn "Setup stopped unexpectedly (line $line of setup.sh, exit code $code)."
+    [ "$STAGE" = asking ] && warn "Nothing was changed." \
+        || warn "It stopped while $STAGE. Your answers are saved: run $CMD again and choose a."
+    warn "If it happens again, $CMD logs may show why."
+    exit "$code"
+}
+trap on_interrupt INT
+trap 'on_error $LINENO' ERR
+
+# The answers ran out (Ctrl-D, or no keyboard attached): stop instead of
+# asking the same question for ever.
+no_input() {
+    echo
+    if [ "$STAGE" = asking ]; then die "No answer could be read (input ended). Nothing was changed.
+       Run $CMD in a terminal so it can ask its questions."; fi
+    die "No answer could be read (input ended)."
+}
 
 # ask VAR "Question" default
 ask() {
     local var=$1 q=$2 def=${3-} ans
-    if [ -n "$def" ]; then read -r -p "  $q [$def]: " ans || true; else read -r -p "  $q: " ans || true; fi
+    if [ -n "$def" ]; then read -r -p "  $q [$def]: " ans || no_input; else read -r -p "  $q: " ans || no_input; fi
     printf -v "$var" '%s' "${ans:-$def}"
 }
 
@@ -51,7 +89,7 @@ ask_check() {
 ask_yes() {
     local var=$1 q=$2 def=$3 ans
     while true; do
-        read -r -p "  $q [$( [ "$def" = y ] && echo Y/n || echo y/N )]: " ans || true
+        read -r -p "  $q [$( [ "$def" = y ] && echo Y/n || echo y/N )]: " ans || no_input
         ans=${ans:-$def}
         case $ans in
             [Yy]*) printf -v "$var" y; return ;;
@@ -108,14 +146,29 @@ detect_public_ip() {
 
 # section "Title": a heading numbered in the order the sections are shown
 SECTION=0
-section() { SECTION=$((SECTION + 1)); bold "$SECTION. $1"; }
+section() {
+    SECTION=$((SECTION + 1))
+    printf '%s\n' "${C_D}────────────────────────────────────────────────────────────────────${C_0}"
+    bold "Step $SECTION: $1"
+}
+
+# The network an address is on, from "192.168.1.50/24": 192.168.1.0/24.
+network_of() {
+    local ip=${1%/*} bits=${1#*/} a b c d n mask
+    [[ $1 == */* ]] && [[ $bits =~ ^[0-9]+$ ]] && [ "$bits" -le 32 ] || return 1
+    IFS=. read -r a b c d <<< "$ip"
+    n=$(( (a << 24) | (b << 16) | (c << 8) | d ))
+    mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+    n=$(( n & mask ))
+    echo "$(( n >> 24 & 255 )).$(( n >> 16 & 255 )).$(( n >> 8 & 255 )).$(( n & 255 ))/$bits"
+}
 
 # ask_password VAR "Question": one that must be given (blank keeps the saved one)
 ask_password() {
     local var=$1 q=$2 cur=${!1-} ans
     while true; do
-        if [ -n "$cur" ]; then read -r -s -p "  $q [Enter keeps the saved one]: " ans || true
-        else read -r -s -p "  $q: " ans || true; fi
+        if [ -n "$cur" ]; then read -r -s -p "  $q (typing is hidden) [Enter keeps the saved one]: " ans || no_input
+        else read -r -s -p "  $q (typing is hidden): " ans || no_input; fi
         echo
         if [ -n "$ans" ]; then printf -v "$var" '%s' "$ans"; return; fi
         [ -n "$cur" ] && return
@@ -126,8 +179,8 @@ ask_password() {
 # ask_secret VAR "Question" (blank keeps the saved one, or makes one up)
 ask_secret() {
     local var=$1 q=$2 cur=${!1-} ans
-    if [ -n "$cur" ]; then read -r -s -p "  $q [Enter keeps the saved one]: " ans || true
-    else read -r -s -p "  $q [Enter makes one up]: " ans || true; fi
+    if [ -n "$cur" ]; then read -r -s -p "  $q (typing is hidden) [Enter keeps the saved one]: " ans || no_input
+    else read -r -s -p "  $q (typing is hidden) [Enter makes one up]: " ans || no_input; fi
     echo
     if [ -n "$ans" ]; then printf -v "$var" '%s' "$ans"
     elif [ -z "$cur" ]; then printf -v "$var" '%s' "$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-16)"
@@ -180,7 +233,12 @@ find_docker() {
         fi
     fi
     if docker info >/dev/null 2>&1; then DOCKER=(docker)
-    elif sudo docker info >/dev/null 2>&1; then DOCKER=(sudo docker)
+    elif command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then DOCKER=(sudo docker)
+    elif command -v sudo >/dev/null 2>&1 && {
+            info "Your user cannot use Docker by itself, so it is used through sudo."
+            info "If sudo asks, type your login password (the typing stays hidden)."
+            hint "(To skip this next time: sudo usermod -aG docker \$USER, then log out and in.)"
+            sudo docker info >/dev/null 2>&1; }; then DOCKER=(sudo docker)
     elif command -v systemctl >/dev/null 2>&1; then
         warn "Docker is installed but not running."
         local yn; ask_yes yn "Start Docker now (needs sudo)?" y
@@ -192,7 +250,20 @@ find_docker() {
     if "${DOCKER[@]}" compose version >/dev/null 2>&1; then COMPOSE=("${DOCKER[@]}" compose)
     elif command -v docker-compose >/dev/null 2>&1; then
         if [ "${DOCKER[0]}" = sudo ]; then COMPOSE=(sudo docker-compose); else COMPOSE=(docker-compose); fi
-    else die "Docker Compose is missing (install docker-compose-v2 or the compose plugin)."; fi
+    else die "Docker Compose is missing. On Debian or Ubuntu: sudo apt-get install docker-compose-v2
+       (elsewhere, install Docker's compose plugin), then run $CMD again."; fi
+}
+
+# Building needs room: warn (but go on) when the disk Docker uses is nearly full.
+check_disk() {
+    local root free_kb
+    root=$("${DOCKER[@]}" info -f '{{.DockerRootDir}}' 2>/dev/null) || return 0
+    free_kb=$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 {print $4}') || return 0
+    [[ $free_kb =~ ^[0-9]+$ ]] || return 0
+    if [ "$free_kb" -lt $((5 * 1024 * 1024)) ]; then
+        warn "Only $((free_kb / 1024 / 1024)) GB is free where Docker keeps its files ($root)."
+        warn "The build needs several GB and may fail if the disk fills up."
+    fi
 }
 
 compose() {
@@ -230,16 +301,18 @@ questions() {
         lan_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' | head -1)
         lan_net=$(ip -4 -o addr show 2>/dev/null | awk -v ip="${lan_ip:-x}" '$4 ~ "^"ip"/" {print $4}' | head -1)
     fi
-    if [ -n "$lan_net" ] && command -v python3 >/dev/null; then
-        lan_net=$(python3 -c "import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)" "$lan_net")
-    fi
+    if [ -n "$lan_net" ]; then lan_net=$(network_of "$lan_net" || echo "$lan_net"); fi
 
     section "A local ATA line"
-    info "An ATA on your network (such as a Linksys PAP2) with a modem or fax machine"
-    info "plugged into its phone port, dialling this server directly."
+    info "An ATA (\"analog telephone adapter\", such as a Linksys PAP2) is a small box"
+    info "with a phone socket. Plug a real modem or fax machine into it, and it can dial"
+    info "this server over your home network, with no phone company involved."
+    hint "No ATA? Answer n. Callers can still reach you through a SIP provider (step 4)."
     ask_yes USE_ATA "Do you want a local ATA line?" "${USE_ATA:-y}"
     if [ "$USE_ATA" = y ]; then
-        info "The ATA's SIP account: you will type these into the ATA."
+        echo
+        info "The ATA logs in to this server with a username and password. Choose them"
+        info "here; at the end you will be shown exactly what to type into the ATA."
         ask_check ATA_USER "SIP username for the ATA" "${ATA_USER:-modem1}" '^[A-Za-z0-9_.-]{1,32}$' \
             "Use letters, digits, '.', '_' or '-' in the username."
         ATA_PASS_MADE=n
@@ -249,21 +322,29 @@ questions() {
             "The number must be digits only."
     fi
 
-    echo; section "This server"
-    info "Found: ${lan_ip:-no address} on ${lan_net:-an unknown network}. Press Enter if that is right."
+    echo; section "This server's place on your network"
+    if [ -n "$lan_ip" ]; then
+        info "This machine looks like it is ${lan_ip} on the network ${lan_net:-(unknown)}."
+        info "That is almost always right: just press Enter twice."
+    else
+        info "This machine's network address could not be found. Your router's list of"
+        info "connected devices shows it, as does: ip -4 addr"
+    fi
     ask_check LAN_IP "This server's address on your network" "${LAN_IP:-$lan_ip}" "$IPV4" \
         "Type an IPv4 address, such as 192.168.1.50."
+    hint "The network is written as its first address and its size: 192.168.1.0/24"
+    hint "covers every address from 192.168.1.0 to 192.168.1.255."
     local net_q="Your local network"
-    [ "$USE_ATA" = y ] && net_q="Your local network (devices allowed to register as an ATA)"
+    [ "$USE_ATA" = y ] && net_q="Your local network (only devices on it may log in as the ATA)"
     ask_check LAN_NET "$net_q" "${LAN_NET:-${lan_net:-192.168.1.0/24}}" "$CIDR" \
         "Type a network with its size, such as 192.168.1.0/24."
 
     echo; section "What answers the calls"
-    info "a) modems and faxes on one number (recommended): every call is answered as a"
-    info "   modem call, and a fax (its calling tone or V.8 call menu) is switched to the"
-    info "   fax answerer"
-    info "b) faxes only: every call is a fax"
-    info "c) modems only"
+    info "a) Modems and faxes on one number (recommended). Every call is answered as a"
+    info "   modem; a fax machine is recognised by its tones and handed to the fax"
+    info "   answerer automatically."
+    info "b) Faxes only: every call is treated as a fax."
+    info "c) Modems only."
     local mode_def=a m
     case ${LINE_MODE:-} in
         fax) mode_def=b ;;
@@ -275,8 +356,11 @@ questions() {
     case $m in a) LINE_MODE=both ;; b) LINE_MODE=fax ;; c) LINE_MODE=modem ;; esac
     line_flags
 
-    echo; section "A SIP provider"
-    info "A phone number people dial from anywhere, from a SIP provider."
+    echo; section "A phone number from a SIP provider"
+    info "A SIP provider is a company that sells phone numbers that ring over the"
+    info "internet (SignalWire, Callcentric and many others). With one, anyone can dial"
+    info "this server from an ordinary phone line, anywhere."
+    hint "Only using your own ATA at home? Answer n."
     local trunk_def=${USE_TRUNK:-n}
     [ "$USE_ATA" = n ] && [ -z "${USE_TRUNK:-}" ] && trunk_def=y
     while true; do
@@ -286,7 +370,9 @@ questions() {
         trunk_def=y
     done
     if [ "$USE_TRUNK" = y ]; then
+        echo
         info "a) SignalWire   b) Callcentric   c) another provider"
+        hint "Have your account's SIP details ready: they are on the provider's website."
         local prov_def=c p
         case ${TRUNK_PROVIDER:-${TRUNK_HOST:-}} in
             signalwire|*signalwire*) prov_def=a ;;
@@ -330,9 +416,10 @@ questions() {
                     "The authentication username is needed (no spaces)."
                 ask_password TRUNK_PASS "Account password"
                 ask_yes TRUNK_REGISTER "Register with the provider (needed for most accounts)?" "${TRUNK_REGISTER:-y}"
-                info "Some providers encrypt the call's audio (SRTP). If calls ring but never"
-                info "answer, run setup again and change this."
-                ask_yes TRUNK_SRTP "Does the provider encrypt the audio (SRTP)?" "${TRUNK_SRTP:-n}"
+                info "Some providers encrypt the call's sound (called SRTP). Their setup page"
+                info "says so if they do. Not sure? Answer n; if calls then ring but never"
+                info "connect, run $CMD again and change this to y."
+                ask_yes TRUNK_SRTP "Does the provider encrypt the sound (SRTP)?" "${TRUNK_SRTP:-n}"
                 ;;
         esac
         if private_ip "$LAN_IP"; then
@@ -341,8 +428,10 @@ questions() {
                 info "Looking up this network's public address..."
                 pub_def=$(detect_public_ip || true)
             fi
-            info "This server is behind a router, so the provider needs your public address."
-            info "Type none if the router does not change addresses (rare)."
+            info "This server is behind a router, so the provider has to be told your"
+            info "internet (public) address. The one found is suggested: press Enter to use it."
+            hint "If your internet address changes now and then, a dynamic-DNS name such as"
+            hint "myhome.duckdns.org can be typed instead."
             ask_check PUBLIC_IP "Public internet address" "$pub_def" "$IPV4|$HOST|^none$" \
                 "Type an IPv4 address such as 203.0.113.7, a host name, or none."
         else
@@ -350,7 +439,7 @@ questions() {
                 "Type an IPv4 address, a host name, or none."
         fi
         [ "$PUBLIC_IP" = none ] && PUBLIC_IP=""
-        info "Every call the provider sends is answered here."
+        info "Every call to your provider number will be answered by this server."
     else
         PUBLIC_IP=""
     fi
@@ -358,7 +447,11 @@ questions() {
     echo; section "Ports"
     SIP_PORT=${SIP_PORT:-5060}; RTP_START=${RTP_START:-10000}; PACER_PORT=${PACER_PORT:-9310}
     derive_ports
-    info "SIP $SIP_PORT (UDP), call audio $RTP_START-$RTP_END (UDP), internal $PACER_PORT-$FAX_PORT (TCP)."
+    info "The server uses these network ports (numbered doors on this machine):"
+    printf '    %-18s %s\n' "$SIP_PORT (UDP)" "where calls arrive (SIP)" \
+        "$RTP_START-$RTP_END (UDP)" "the calls' sound" \
+        "$PACER_PORT-$FAX_PORT (TCP)" "inside this machine only, between its parts"
+    hint "Change them only if another program already uses one; you will be told if so."
     local problem keep
     problem=$(ports_problem || true)
     if [ -z "$problem" ]; then
@@ -378,25 +471,28 @@ questions() {
 
     if [ "$MODEM" = y ]; then
         echo; section "Modem modes"
-        info "V.90, V.34, V.32bis, V.22bis, V.23, Bell 103, V.21 and HST are always on."
+        info "The everyday modes (V.90 56k, V.34 33.6k, V.32bis, V.22bis, V.23, Bell 103,"
+        info "V.21 and HST) are always on. These extras can be switched on or off:"
         X2=${X2:-y}; K56=${K56:-n}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
-        onoff() { [ "$1" = y ] && echo on || echo off; }
-        info "Now: x2 $(onoff "$X2"), K56flex $(onoff "$K56"), V.92 PCM upstream $(onoff "$PCM_UP"), Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")."
-        local same=n
-        [ "$X2$K56$PCM_UP$QC$V8BIS" = ynyyn ] && same=y
-        [ "$same" = y ] && info "(These are the recommended settings.)"
+        modes_list
+        if [ "$X2$K56$PCM_UP$QC$V8BIS" = ynyyn ]; then hint "These are the recommended settings."; fi
         ask_yes keep "Keep these?" y
         if [ "$keep" = n ]; then
-            ask_yes X2 "U.S. Robotics x2 (56k; needs a u-law line)" "$X2"
-            info "K56flex is the other 56k: Rockwell and Lucent modems and their"
-            info "compatibles. It is chosen by V.8bis, and is answered before x2."
-            ask_yes K56 "K56flex (56k; experimental)" "$K56"
+            echo
+            info "x2 is U.S. Robotics' own 56k, from before V.90 (it needs the call to stay"
+            info "u-law all the way, as an ATA at home does)."
+            ask_yes X2 "Answer x2 callers?" "$X2"
+            info "K56flex is the other early 56k, used by Rockwell and Lucent modems."
+            info "Only one of x2 and K56flex can be on."
+            ask_yes K56 "Answer K56flex callers? (experimental)" "$K56"
             pick_one_56k
-            ask_yes PCM_UP "V.92 PCM upstream (faster uploads; experimental)" "$PCM_UP"
-            ask_yes QC "V.92 Quick Connect (faster reconnects)" "$QC"
+            info "V.92 PCM upstream lets V.92 modems upload faster than 33.6k."
+            ask_yes PCM_UP "Turn on V.92 PCM upstream? (experimental)" "$PCM_UP"
+            info "V.92 Quick Connect makes a modem's second and later calls connect faster."
+            ask_yes QC "Turn on V.92 Quick Connect?" "$QC"
             info "V.8bis is another way for modems to start a call. Callers connect without it;"
             info "turning it on is experimental and has not been tested on live calls."
-            ask_yes V8BIS "V.8bis answering (experimental)" "$V8BIS"
+            ask_yes V8BIS "Turn on V.8bis answering? (experimental)" "$V8BIS"
         else
             pick_one_56k
         fi
@@ -406,14 +502,17 @@ questions() {
 
     if [ "$MODEM" = y ]; then
         echo; section "Dial-up login"
-        info "Without a login, any caller's PPP connects straight away (blank username and"
-        info "password in the dialer). With one, PPP asks for it and refuses any other."
-        ask_yes PPP_LOGIN "Require a username and password for PPP?" "${PPP_LOGIN:-n}"
+        info "Once a modem connects, the caller's computer starts its internet connection"
+        info "(PPP), which can ask for a username and password."
+        info "  n: anyone who calls gets online; the dialer's username and password are"
+        info "     left blank (simplest)."
+        info "  y: callers must type the username and password you choose here."
+        ask_yes PPP_LOGIN "Require a username and password?" "${PPP_LOGIN:-n}"
         if [ "$PPP_LOGIN" = y ]; then
-            ask_check PPP_USER "PPP username" "${PPP_USER:-dialup}" '^[A-Za-z0-9_.@-]{1,64}$' \
-                "Use letters, digits, '.', '_', '@' or '-' in the PPP username."
+            ask_check PPP_USER "Dial-up username" "${PPP_USER:-dialup}" '^[A-Za-z0-9_.@-]{1,64}$' \
+                "Use letters, digits, '.', '_', '@' or '-' in the username."
             while true; do
-                ask_password PPP_PASSWORD "PPP password"
+                ask_password PPP_PASSWORD "Dial-up password"
                 [[ $PPP_PASSWORD =~ ^[^\'[:cntrl:]]{1,64}$ ]] && break
                 warn "Use up to 64 characters, without ' or control characters."
                 PPP_PASSWORD=
@@ -427,31 +526,54 @@ questions() {
 
     if [ "$FAX" = y ]; then
         echo; section "Fax"
-        info "The fax answerer takes V.34 (Super G3, up to 33600), V.17, V.29 and V.27 ter,"
-        info "and saves each fax as a PDF."
-        ask_check FAX_ID "Station name the fax sends to callers (up to 20 characters)" "${FAX_ID:-SoftFax}" '^[A-Za-z0-9 +._-]{1,20}$' \
+        info "Faxes are received at up to 33600 bit/s (V.34, V.17, V.29 and V.27 ter) and"
+        info "each one is saved as a PDF file in $DEPLOY/fax/."
+        info "The station name is shown on the sending fax machine's display and report."
+        ask_check FAX_ID "Station name (up to 20 characters)" "${FAX_ID:-SoftFax}" '^[A-Za-z0-9 +._-]{1,20}$' \
             "Use up to 20 letters, digits, spaces or + . _ - in the station name."
     fi
 }
 
+onoff() { [ "$1" = y ] && echo on || echo off; }
+yesno() { [ "$1" = y ] && echo yes || echo no; }
+
+# The optional modem modes, one per line, as they are now.
+modes_list() {
+    printf '    %-20s %-4s %s\n' \
+        "x2" "$(onoff "$X2")" "U.S. Robotics 56k" \
+        "K56flex" "$(onoff "$K56")" "Rockwell/Lucent 56k (experimental)" \
+        "V.92 PCM upstream" "$(onoff "$PCM_UP")" "faster uploads (experimental)" \
+        "V.92 Quick Connect" "$(onoff "$QC")" "faster repeat calls" \
+        "V.8bis answering" "$(onoff "$V8BIS")" "(experimental)"
+}
+
+# row "Label" "value"
+row() { printf '  %-20s %s\n' "$1" "$2"; }
+
 summary() {
-    echo; bold "Summary"
-    info "Server address      $LAN_IP (local network $LAN_NET)"
-    [ -n "$PUBLIC_IP" ] && info "Public address      $PUBLIC_IP"
-    [ "$USE_ATA" = y ] && info "ATA account         $ATA_USER, modem dials $MODEM_NUMBER"
-    [ "$USE_TRUNK" = y ] && info "SIP provider        $TRUNK_USER @ $TRUNK_HOST (register: $TRUNK_REGISTER, encrypted audio: $TRUNK_SRTP)"
-    info "Ports               SIP $SIP_PORT/udp, RTP $RTP_START-$RTP_END/udp"
-    if [ "$MODEM" = y ]; then info "Modes               x2 $X2, K56flex $K56, V.92 PCM upstream $PCM_UP, Quick Connect $QC, V.8bis $V8BIS"; fi
-    if [ "$MODEM" = y ]; then
-        if [ "$PPP_LOGIN" = y ]; then info "Dial-up login       username $PPP_USER (password set)"
-        else info "Dial-up login       none (any caller connects)"; fi
-    fi
+    echo; bold "Your settings"
     case $LINE_MODE in
-        both) info "Answers             modems and faxes (a fax is switched to the fax answerer)" ;;
-        fax) info "Answers             faxes only" ;;
-        *) info "Answers             modems only" ;;
+        both) row "Answers" "modems and faxes (a fax is handed to the fax answerer)" ;;
+        fax) row "Answers" "faxes only" ;;
+        *) row "Answers" "modems only" ;;
     esac
-    if [ "$FAX" = y ]; then info "Fax station name    \"$FAX_ID\""; fi
+    row "This server" "$LAN_IP (local network $LAN_NET)"
+    if [ "$USE_ATA" = y ]; then row "Local ATA" "logs in as $ATA_USER; the modem dials $MODEM_NUMBER"
+    else row "Local ATA" "none"; fi
+    if [ "$USE_TRUNK" = y ]; then
+        row "SIP provider" "$TRUNK_USER at $TRUNK_HOST"
+        row "" "logs in: $(yesno "$TRUNK_REGISTER"), encrypted sound: $(yesno "$TRUNK_SRTP")"
+        if [ -n "$PUBLIC_IP" ]; then row "Public address" "$PUBLIC_IP"; fi
+    else row "SIP provider" "none"; fi
+    row "Ports" "SIP $SIP_PORT/udp, sound $RTP_START-$RTP_END/udp"
+    if [ "$MODEM" = y ]; then
+        row "Extra modem modes" "x2 $(onoff "$X2"), K56flex $(onoff "$K56"), PCM upstream $(onoff "$PCM_UP"),"
+        row "" "Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")"
+        if [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)"
+        else row "Dial-up login" "none (anyone who calls gets online)"; fi
+    fi
+    if [ "$FAX" = y ]; then row "Fax station name" "\"$FAX_ID\""; fi
+    return 0
 }
 
 # --- writing the configs ----------------------------------------------------
@@ -700,68 +822,100 @@ wait_ready() {
 
 check() {
     local ok=1
-    echo; bold "Checks"
+    echo; bold "Checking that everything works"
     if "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "module show like app_audiosocket" 2>/dev/null | grep -q Running; then
-        info "Asterisk is running with the patched AudioSocket."
-    else warn "Asterisk or its AudioSocket module is not running (./setup.sh logs)."; ok=0; fi
+        good "Asterisk (the phone exchange) is running."
+    else warn "Asterisk or its AudioSocket module is not running."; ok=0; fi
     if [ "${MODEM:-y}" = y ]; then
         if "${DOCKER[@]}" exec v90modem-answerer sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
             | grep -qi ":$(printf '%04X' "$ANSWERER_PORT") 0A"; then
-            info "The modem answerer is listening."
-        else warn "The modem answerer is not listening yet (./setup.sh logs)."; ok=0; fi
+            good "The modem answerer is ready for calls."
+        else warn "The modem answerer is not ready yet."; ok=0; fi
     fi
     if [ "${FAX:-n}" = y ]; then
         if "${DOCKER[@]}" exec v90modem-faxd sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
             | grep -qi ":$(printf '%04X' "$FAX_PORT") 0A"; then
-            info "The fax answerer is listening."
-        else warn "The fax answerer is not listening yet (./setup.sh logs)."; ok=0; fi
+            good "The fax answerer is ready for calls."
+        else warn "The fax answerer is not ready yet."; ok=0; fi
     fi
     if [ "${USE_TRUNK:-n}" = y ] && [ "${TRUNK_REGISTER:-n}" = y ]; then
         local reg=""
+        info "Logging in to the SIP provider (up to 20 seconds)..."
         for _ in $(seq 1 10); do
             reg=$("${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "pjsip show registrations" 2>/dev/null | grep -E 'trunk-registration' || true)
             echo "$reg" | grep -q Registered && break
             sleep 2
         done
-        if echo "$reg" | grep -q Registered; then info "Registered with the SIP provider."
-        else warn "Not registered with the SIP provider yet: check its server, username and password."; ok=0; fi
+        if echo "$reg" | grep -q Registered; then good "Logged in to the SIP provider."
+        else
+            warn "Not logged in to the SIP provider yet. Check its server name, username and"
+            warn "password (run $CMD again and choose b to retype them)."
+            ok=0
+        fi
     fi
     [ $ok = 1 ]
 }
 
+# What to do now, in numbered steps. "again" leaves out the one-time note
+# about a password made up during setup.
 instructions() {
-    echo; bold "Next steps"
+    local n=0 when=${1-}
+    step() { n=$((n + 1)); echo; bold "  $n. $1"; }
+    ata_row() { printf '       %-20s %s\n' "$1" "$2"; }
+    echo; bold "What to do next"
     if [ "${USE_ATA:-n}" = y ]; then
-        info "On the ATA's line settings:"
-        info "  Proxy / SIP server:   $LAN_IP:$SIP_PORT"
-        info "  User ID / username:   $ATA_USER"
-        if [ "${ATA_PASS_MADE:-n}" = y ]; then
-            info "  Password:             $ATA_PASS   (made up for you; write it down)"
+        step "Set up the ATA"
+        info "   Open the ATA's settings page (for a PAP2, type its address into a web"
+        info "   browser) and, on the line the modem is plugged into, set:"
+        ata_row "Proxy / SIP server" "$LAN_IP:$SIP_PORT"
+        ata_row "User ID" "$ATA_USER"
+        if [ "${ATA_PASS_MADE:-n}" = y ] && [ "$when" != again ]; then
+            ata_row "Password" "$ATA_PASS   <- made up for you: write it down"
         else
-            info "  Password:             (the one you chose; ./setup.sh status --show-password shows it)"
+            ata_row "Password" "the one you chose ($CMD status --show-password shows it)"
         fi
-        info "  Codec:                G.711 u-law only"
-        info "  Silence suppression, echo cancellation, echo suppression: off"
-        info "  Jitter buffer:        small and fixed"
-        info "Then the modem or fax machine dials $MODEM_NUMBER (on a PAP2: *99$MODEM_NUMBER)."
+        ata_row "Codec" "G.711 u-law only"
+        ata_row "Jitter buffer" "small and fixed"
+        info "   and turn OFF silence suppression, echo cancellation and echo suppression."
+        info "   Then the modem or fax machine dials $MODEM_NUMBER (on a PAP2: *99$MODEM_NUMBER)."
     fi
     if [ "${USE_TRUNK:-n}" = y ]; then
-        info "Callers dial your provider's number. Behind a router, forward UDP $SIP_PORT and"
-        info "$RTP_START-$RTP_END to $LAN_IP, and turn off the router's SIP ALG."
+        step "Let calls in through your router"
+        info "   In your router's settings (often under \"Port forwarding\"), send these to"
+        info "   this server, $LAN_IP:"
+        info "     UDP port $SIP_PORT, and UDP ports $RTP_START to $RTP_END"
+        info "   If the router has a \"SIP ALG\" option, turn it off: it breaks calls."
+        info "   Callers then dial your number from the SIP provider."
     fi
-    info "Open the same UDP ports in this machine's firewall if it has one."
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+        step "Open this machine's firewall"
+        info "   This machine's firewall (ufw) is on. Allow the call ports with:"
+        info "     sudo ufw allow $SIP_PORT/udp && sudo ufw allow $RTP_START:$RTP_END/udp"
+    else
+        step "Check this machine's firewall"
+        info "   If it has one turned on, allow UDP port $SIP_PORT and UDP $RTP_START-$RTP_END."
+    fi
     if [ "${MODEM:-y}" = y ]; then
-        if [ "${PPP_LOGIN:-n}" = y ]; then info "Dial-up clients: username $PPP_USER and the PPP password you chose; set DNS to 10.0.2.3."
-        else info "Dial-up clients: no username or password; set DNS to 10.0.2.3."; fi
+        step "Set up the dial-up connection on the calling computer"
+        if [ "${PPP_LOGIN:-n}" = y ]; then
+            info "   Username: $PPP_USER   Password: the one you chose"
+        else
+            info "   Leave the username and password blank."
+        fi
+        info "   DNS server: 10.0.2.3"
     fi
     if [ "${FAX:-n}" = y ]; then
-        info "Faxes are saved in $DEPLOY/fax/ as PDFs"
-        info "(<call id>.pdf, with <call id>.txt saying how the call went)."
+        step "Find received faxes"
+        info "   In $DEPLOY/fax/: each fax is a PDF, with a .txt beside it that says how"
+        info "   the call went."
     fi
-    info "./setup.sh status shows what is running; ./setup.sh logs follows the calls."
+    echo
+    bold "Useful commands"
+    row "  $CMD status" "is it running? recent calls"
+    row "  $CMD logs" "watch calls as they happen"
+    row "  $CMD" "change settings"
+    row "  $CMD help" "all the commands"
 }
-
-# --- commands ---------------------------------------------------------------
 
 load_settings() {
     if [ -f "$SETTINGS" ]; then set -a; . "$SETTINGS"; set +a; fi
@@ -780,8 +934,8 @@ load_settings() {
 
 cmd_setup() {
     bold "V.90 modem server setup"
-    info "This builds and runs Asterisk, the audio pacer, the modem answerer and"
-    info "(if you want faxes) the fax answerer in Docker."
+    info "This sets up a dial-up server: modems (and fax machines) call it, and"
+    info "modem callers get online through it. It runs in Docker."
     echo
     find_docker
     load_settings
@@ -791,29 +945,44 @@ cmd_setup() {
     if [ -f "$SETTINGS" ] && [ -n "${LAN_IP:-}" ] && [ -n "${LAN_NET:-}" ] && [ -n "${SIP_PORT:-}" ] \
         && [ -n "${RTP_START:-}" ] && [ -n "${PACER_PORT:-}" ] && [ -n "${USE_ATA:-}" ] && [ -n "${USE_TRUNK:-}" ]; then
         derive_ports
-        bold "You have set this up before"
+        bold "This server has been set up before, with these settings:"
         summary
         echo
-        info "a) keep these settings and rebuild and start (nothing is asked)"
-        info "b) go through the questions (your answers are the defaults: Enter keeps each)"
-        local k; ask_choice k "Answer with a or b" a a b
+        info "a) Keep these settings: rebuild and start, with no questions"
+        info "b) Change settings: go through the questions again (your saved answers are"
+        info "   the suggestions, so Enter keeps each one)"
+        local k; ask_choice k "Type a or b" a a b
         [ "$k" = a ] && again=y
         echo
     fi
     if [ "$again" = n ]; then
-        info "Press Enter to take the answer shown in [brackets]. Ctrl-C quits without"
-        info "changing anything."
+        bold "How this works"
+        info "1. A few questions (a few minutes)."
+        info "   - Press Enter to take the suggestion shown in [brackets]."
+        info "   - [Y/n] means Enter is yes; [y/N] means Enter is no."
+        info "   - A mistyped answer is simply asked again."
+        info "   - Ctrl-C quits at any time; nothing is changed until you confirm."
+        info "2. You check a summary and confirm."
+        info "3. It builds and starts the server, then shows what to do next."
+        echo
+        info "Good to have at hand:"
+        info "  - for a SIP provider: your account's SIP server, username and password"
+        info "  - for an ATA: access to its settings page (you type the server's details"
+        info "    into it at the end)"
         echo
         questions
         summary
         echo
-        local go; ask_yes go "Write the configuration and start?" y
-        [ "$go" = y ] || { info "Nothing changed."; exit 0; }
+        info "Nothing has been changed yet."
+        local go; ask_yes go "Save these settings, then build and start the server?" y
+        [ "$go" = y ] || { info "Nothing changed. Run $CMD again whenever you like."; exit 0; }
     else
         local problem; problem=$(ports_problem || true)
-        [ -z "$problem" ] || die "$problem Run ./setup.sh again and choose b to pick other ports."
+        [ -z "$problem" ] || die "$problem
+       Run $CMD again and choose b to pick other ports."
     fi
 
+    STAGE="saving the settings"
     write_configs
     # Containers of a part now turned off (a profile no longer chosen) are
     # not removed by "up": take them away first.
@@ -821,55 +990,110 @@ cmd_setup() {
     [ "$MODEM" = y ] || off+=(pacer answerer)
     [ "$FAX" = y ] || off+=(faxd)
     if [ ${#off[@]} -gt 0 ]; then COMPOSE_PROFILES=modem,fax compose rm -sf "${off[@]}" >/dev/null 2>&1 || true; fi
-    echo; bold "Building (the first build takes several minutes)"
-    compose build || die "The build failed: the messages above say why (often no internet, or a full disk).
-       Your answers are saved: fix that and run ./setup.sh again, then choose a."
-    echo; bold "Starting"
-    compose up -d --force-recreate || die "The containers would not start (see above, or ./setup.sh logs)."
+    echo; bold "Building the server"
+    info "The first build downloads and compiles a lot, so it takes a while (longer on"
+    info "a slow machine or connection). Lots of text scrolling by is normal. Later"
+    info "builds are much quicker."
+    check_disk
+    echo
+    STAGE="building"
+    compose build || die "The build failed. The messages just above say why (most often: no internet
+       connection, or a full disk). Your answers are saved: fix that, run $CMD
+       again and choose a."
+    echo; bold "Starting the server"
+    STAGE="starting"
+    compose up -d --force-recreate || die "The server would not start (see the messages above, or $CMD logs)."
+    info "Waiting for it to come up..."
     wait_ready || warn "Asterisk is slow to start."
     sleep 3
+    STAGE=done
     if check; then
-        echo; bold "All set: the server is running."
+        echo; printf '%s%s%s\n' "$C_G$C_B" "All set: the server is running." "$C_0"
     else
-        echo; warn "Running, but something above needs a look. ./setup.sh logs shows the details."
+        echo; warn "The server is running, but something above needs a look."
+        warn "$CMD logs shows what each part is doing (Ctrl-C stops watching)."
     fi
     instructions
 }
 
 cmd_status() {
     find_docker; need_setup; load_settings
-    bold "Containers"; compose ps
-    echo; bold "SIP"
-    "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "pjsip show contacts" 2>/dev/null | grep -E 'Contact:' || info "(no devices registered)"
+    derive_ports
+    bold "Parts of the server"; compose ps
+    echo; bold "Phone connections"
+    "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "pjsip show contacts" 2>/dev/null | grep -E 'Contact:' \
+        || info "(no ATA or other device is logged in)"
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "pjsip show registrations" 2>/dev/null | grep -E 'Registered|Rejected|Unregistered|Failed' || true
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "core show channels count" 2>/dev/null | grep -i 'active call' || true
-    echo; bold "Recent calls"
-    if [ "${MODEM:-y}" = y ]; then "${DOCKER[@]}" logs --since 24h v90modem-answerer 2>&1 | grep -E 'DATA MODE|call summary' | tail -10 || true; fi
+    if [ "${MODEM:-y}" = y ]; then
+        echo; bold "Recent modem calls (last 24 hours)"
+        "${DOCKER[@]}" logs --since 24h v90modem-answerer 2>&1 | grep -E 'DATA MODE|call summary' | tail -10 \
+            || info "(none)"
+    fi
     if [ "${FAX:-n}" = y ]; then
-        echo; bold "Recent faxes ($DEPLOY/fax)"
-        "${DOCKER[@]}" logs --since 24h v90modem-faxd 2>&1 | grep -E 'ended after|closed after' | tail -10 || true
+        echo; bold "Recent faxes (last 24 hours; saved in $DEPLOY/fax)"
+        "${DOCKER[@]}" logs --since 24h v90modem-faxd 2>&1 | grep -E 'ended after|closed after' | tail -10 \
+            || info "(none)"
     fi
     if [ "${1-}" = --show-password ]; then
-        echo
-        if [ "${USE_ATA:-n}" = y ]; then info "ATA password: $ATA_PASS"; fi
-        if [ "${MODEM:-y}" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then info "PPP login:    $PPP_USER / $PPP_PASSWORD"; fi
+        echo; bold "Passwords"
+        if [ "${USE_ATA:-n}" = y ]; then row "ATA password" "$ATA_PASS"; fi
+        if [ "${MODEM:-y}" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
         if [ "${USE_ATA:-n}" != y ] && [ "${PPP_LOGIN:-n}" != y ]; then info "(no passwords to show)"; fi
     fi
+    instructions again
+}
+
+usage() {
+    bold "V.90 modem server: setup and control"
+    echo
+    local f='  %-36s %s\n'
+    printf "$f" "$CMD" "set up, or change settings (and rebuild)" \
+        "$CMD status" "is it running? recent calls, how to connect" \
+        "$CMD status --show-password" "the same, also showing the passwords" \
+        "$CMD logs" "watch the server work (Ctrl-C stops watching)" \
+        "$CMD restart" "restart it (also after editing its config files)" \
+        "$CMD stop" "stop answering calls (restart starts it again)" \
+        "$CMD uninstall" "remove its containers and images (settings stay)" \
+        "$CMD help" "this list"
+    echo
+    info "Your answers are saved in deploy/generated/ (readable only by you)."
 }
 
 main() {
     case ${1-setup} in
         setup|"") cmd_setup ;;
         status) shift; cmd_status "$@" ;;
-        logs) find_docker; need_setup; compose logs -f --tail 50 ;;
-        restart) find_docker; need_setup; compose up -d --force-recreate ;;
-        stop) find_docker; need_setup; compose stop ;;
+        logs)
+            find_docker; need_setup
+            info "Showing the server's messages as they happen. Ctrl-C stops watching"
+            info "(the server keeps running)."
+            echo
+            trap - INT
+            compose logs -f --tail 50 || true ;;
+        restart)
+            find_docker; need_setup
+            compose up -d --force-recreate
+            echo; good "Restarted. $CMD status shows how it is doing." ;;
+        stop)
+            find_docker; need_setup
+            compose stop
+            echo; good "Stopped. No calls are answered until you run $CMD restart." ;;
         uninstall)
             find_docker; need_setup
-            local yn; ask_yes yn "Stop and remove the modem server's containers and images (configs stay)?" n
-            [ "$yn" = y ] && compose down --rmi local ;;
-        -h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
-        *) die "Unknown command '$1' (try ./setup.sh help)." ;;
+            info "This removes the server's containers and images (the built program)."
+            info "Your settings and received faxes stay in $DEPLOY, so setting it up again"
+            info "later only needs $CMD (choose a)."
+            local yn; ask_yes yn "Remove the modem server's containers and images?" n
+            if [ "$yn" = y ]; then
+                compose down --rmi local
+                echo; good "Removed. To delete the saved settings too: rm -rf $GEN"
+            else
+                info "Nothing removed."
+            fi ;;
+        -h|--help|help) usage ;;
+        *) die "Unknown command '$1'. These are the commands:
+$(usage)" ;;
     esac
 }
 
