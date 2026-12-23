@@ -287,6 +287,9 @@ impl Modem {
             if matches!(training.status(), training::Status::Failed(_))
                 && self.training_retrains < TRAINING_RETRAINS
             {
+                if training.status() == training::Status::Failed(training::NO_CALL_S) {
+                    self.phase2.training_unanswered();
+                }
                 self.phase2 = self.phase2.again();
                 self.training = None;
                 self.reset_training_rate();

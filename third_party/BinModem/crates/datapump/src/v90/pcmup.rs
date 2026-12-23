@@ -1283,6 +1283,7 @@ impl Machine {
                 let first = self.heard.symbol(end).unwrap_or(0);
                 self.acknowledged = true;
                 self.b1u_at = Some(first + 12);
+                self.listener.hold_tracking();
                 self.say(format!("E2u heard from symbol {first}"));
                 if let Some(at) = self.cpu_at {
                     let gap = (self.now - at) as f64 / FS;

@@ -175,6 +175,8 @@ const HEARD_TRN: usize = 64;
 /// Slack on a far end's reply in the recovery timers, for this end's own
 /// detection and transmit delays.
 const SLACK: f64 = 0.3;
+/// Why the answer modem's phase 3 failed when the call modem never sent S.
+pub(crate) const NO_CALL_S: &str = "no S from the call modem";
 
 /// Whole MP' sequences sent before E. The recommendation asks only that the
 /// one going out be finished, but on a VoIP call one of a jitter buffer's
@@ -1710,7 +1712,7 @@ impl Modem {
                 if self.source.segment == Segment::J {
                     // 11.3.2.2.1: S-bar within 600 ms and a round trip of J.
                     self.rx.hunt_full_s();
-                    self.deadline = Some((self.samples(0.6 + self.rtd() + SLACK), "no S from the call modem"));
+                    self.deadline = Some((self.samples(0.6 + self.rtd() + SLACK), NO_CALL_S));
                     self.enter(Stage::AnswerAwaitS);
                 }
             }
@@ -2395,7 +2397,7 @@ mod tests {
         for _ in 0..(4.0 * FS) as usize {
             answerer.step(0.0);
         }
-        assert_eq!(answerer.status(), Status::Failed("no S from the call modem"));
+        assert_eq!(answerer.status(), Status::Failed(NO_CALL_S));
     }
 
     #[test]

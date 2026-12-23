@@ -309,6 +309,9 @@ impl Presence {
     }
 }
 
+/// Trainings unanswered at a symbol rate before another is chosen.
+const UNANSWERED: u8 = 2;
+
 /// Phase 2, one end of it.
 #[derive(Debug, Clone)]
 pub struct Modem {
@@ -352,6 +355,11 @@ pub struct Modem {
 
     ours: Info0,
     far: Option<Info0>,
+    /// How often this end (the answer modem) sent its training at each symbol
+    /// rate and the call modem never answered, by index: after
+    /// [`UNANSWERED`], not asked for again while another will do (see
+    /// [`Modem::training_unanswered`]).
+    unanswered: [u8; 6],
     /// When the far end's INFO0 was last received, for noticing it come again.
     far_info0_count: u32,
     first_reversal_at: Option<u64>,
@@ -452,6 +460,7 @@ impl Modem {
             read_until: u64::MAX,
             ours: Self::capabilities(),
             far: None,
+            unanswered: [0; 6],
             far_info0_count: 0,
             first_reversal_at: None,
             round_trip: None,
@@ -596,6 +605,7 @@ impl Modem {
             Some(pcm) => Self::v90_retrain(pcm, self.fs, far, self.far_info0d),
             None => Self::retrain(self.role, self.fs, far),
         };
+        modem.unanswered = self.unanswered;
         modem.pcm_declined = self.pcm_declined;
         modem.pcm_upstream_offer = self.pcm_upstream_offer;
         modem.v92 = self.v92;
@@ -612,6 +622,19 @@ impl Modem {
             modem.presence.floor = level * TONE_B_FLOOR;
         }
         modem
+    }
+
+    /// The call modem sent no S after this end's TRN and J: it did not train
+    /// on them at the symbol rate INFO1a chose. The probe reads the line the
+    /// same way each time, so the retrain would choose the same rate and fail
+    /// the same way (2026-12-22, a U.S. caller: 3429 three times, then hung
+    /// up; the same line took 3200). Once can be a lost INFO1a, which says
+    /// nothing about the rate; after twice INFO1a chooses among the rest.
+    pub fn training_unanswered(&mut self) {
+        if let (Role::Answer, Some(info1a)) = (self.role, self.info1a) {
+            let count = &mut self.unanswered[info1a.answer_to_call.index() as usize];
+            *count = count.saturating_add(1);
+        }
     }
 
     /// Ask for V.34 in INFO1a from now on, even of a V.90 digital modem
@@ -1599,7 +1622,9 @@ impl Modem {
         };
         let towards_call: Vec<(SymbolRate, u8)> =
             SymbolRate::ALL.iter().map(|&r| (r, info1c.probed[r.index() as usize].max_rate)).collect();
-        let answer_to_call = best(&towards_call).map_or(SymbolRate::S2400, |b| b.0);
+        let untried: Vec<(SymbolRate, u8)> =
+            towards_call.iter().copied().filter(|(r, _)| self.unanswered[r.index() as usize] < UNANSWERED).collect();
+        let answer_to_call = best(&untried).or_else(|| best(&towards_call)).map_or(SymbolRate::S2400, |b| b.0);
         // Towards this end: what this end read of the call modem's L2, within
         // the asymmetry both ends allow.
         let steps = u32::from(far.asymmetry.min(self.ours.asymmetry));
@@ -2190,6 +2215,22 @@ mod tests {
             assert!((rtd - 1.5).abs() < 0.002, "{who} measured {rtd}");
             assert_eq!(m.recoveries(), 0, "{who} timed out rather than hearing a reversal");
         }
+    }
+
+    #[test]
+    fn a_symbol_rate_the_call_modem_never_answered_is_not_chosen_again() {
+        let mut line = Line::new(0.020, 6.0, f64::INFINITY, 55.0);
+        let (caller, mut answerer) = call(&mut line, 12.0);
+        let info1c = caller.info1c().unwrap();
+        assert_eq!(answerer.settle(&info1c).answer_to_call, SymbolRate::S3429);
+        answerer.training_unanswered();
+        assert_eq!(answerer.settle(&info1c).answer_to_call, SymbolRate::S3429, "one miss may be a lost INFO1a");
+        answerer.training_unanswered();
+        let mut next = answerer.again();
+        assert_eq!(next.settle(&info1c).answer_to_call, SymbolRate::S3200);
+        // All of them tried: the best again, not the slowest.
+        next.unanswered = [UNANSWERED; 6];
+        assert_eq!(next.settle(&info1c).answer_to_call, SymbolRate::S3429);
     }
 
     #[test]

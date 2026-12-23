@@ -131,6 +131,17 @@ const MAIN: usize = 36;
 /// Receive equaliser: forward and decision-feedback lengths.
 const EQUALISER: usize = 64;
 const FEEDBACK: usize = 32;
+/// Step of the equaliser's tracking once trained (normalised LMS on its own
+/// decisions). The analogue modem's transmit clock moves against the network's
+/// while it reads the DIL, seconds long: an equaliser left as TRN1u trained it
+/// went from 0.04 rms error to 0.5 by CPt's end, and E1u was misread
+/// (2026-12-22, a U.S. caller, both tries). Tracked, the same samples stay at 0.03.
+const TRACK: f64 = 0.1;
+/// The equaliser is kept as it was every so many symbols, and so many of them:
+/// a change of modulation is known after it happened, and what was decided
+/// meanwhile, and learned from, was read by the wrong one.
+const KEPT_EVERY: usize = 48;
+const KEPT: usize = 256;
 /// Mean square below which nothing is taken for Ru (codec units).
 const FLOOR: f64 = 1000.0;
 /// Symbols of Ru the Listener wants before it looks for the reversal.
@@ -157,8 +168,10 @@ enum Phase {
 /// The receive equaliser for TRN1u, designed across samples rather than in
 /// one: four regularisations of 64 delays, each delay one solve, was 60-90
 /// ms of a single sample on the server and a gap the line heard. One delay
-/// a sample takes 4 x 64 samples (32 ms) and gives what the one-shot design
-/// gave.
+/// every fourth sample takes 4 x 64 x 4 samples (128 ms) and gives what the
+/// one-shot design gave. One every sample was still more than a small server
+/// could do in time: 44 ms late on a one-core VPS (2026-12-23), the line heard
+/// it, and the far gateway's playout moved our echo 20 ms off the canceller.
 #[derive(Debug, Clone)]
 struct Training {
     base: usize,
@@ -177,6 +190,8 @@ struct Training {
 const RATIOS: [f64; 4] = [1e-3, 1e-4, 1e-5, 1e-6];
 /// Equaliser delays tried per sample while training.
 const DELAYS_PER_SAMPLE: usize = 1;
+/// ... and how many samples apart.
+const SAMPLES_PER_DELAY: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Modulation {
@@ -211,6 +226,12 @@ pub struct Listener {
     /// Decision feedback: minus the combined response after the main tap.
     p1: Vec<f64>,
     delay: usize,
+    /// The equaliser follows its decisions (see [`TRACK`]) from this symbol on.
+    track_from: usize,
+    /// The equaliser as it was before symbol n, oldest first (see [`KEPT`]).
+    kept: std::collections::VecDeque<(usize, Vec<f64>, Vec<f64>)>,
+    /// TRN1u's mean square, for telling the far end from silence.
+    level: f64,
     /// Every symbol decided so far, in LU, for the feedback; and what the
     /// equaliser gave for each before the decision.
     decided: Vec<f64>,
@@ -261,6 +282,9 @@ impl Listener {
             w: Vec::new(),
             p1: Vec::new(),
             delay: 0,
+            track_from: 0,
+            kept: std::collections::VecDeque::new(),
+            level: FLOOR,
             decided: Vec::new(),
             softs: Vec::new(),
             base: 0,
@@ -404,6 +428,8 @@ impl Listener {
         let signs = super::design::trn1u_signs(TRAIN);
         let channel = super::design::estimate(&self.y[base..base + TRAIN], &signs, TAPS);
         self.base = base;
+        self.kept.clear();
+        self.level = self.y[base..base + TRAIN].iter().map(|v| v * v).sum::<f64>() / TRAIN as f64;
         // The regularisation that decides TRN1u best, fed back with the
         // known signs.
         let mut best: Option<(f64, super::design::Equaliser)> = None;
@@ -443,6 +469,8 @@ impl Listener {
         let signs = super::design::trn1u_signs(TRAIN);
         let channel = super::design::estimate(&self.y[base..base + TRAIN], &signs, TAPS);
         self.base = base;
+        self.kept.clear();
+        self.level = self.y[base..base + TRAIN].iter().map(|v| v * v).sum::<f64>() / TRAIN as f64;
         let job = super::design::EqualiseJob::new(&channel.h, EQUALISER, FEEDBACK, RATIOS[0]);
         let end = self.y.len();
         self.training = Some(Box::new(Training { base, end, channel, signs, ratio: 0, job, best: None }));
@@ -451,6 +479,9 @@ impl Listener {
 
     /// A few more of the equaliser's delays; Trained once all are done.
     fn train_step(&mut self) -> Option<Heard> {
+        if !self.y.len().is_multiple_of(SAMPLES_PER_DELAY) {
+            return None;
+        }
         let mut t = self.training.take()?;
         let Some(e) = t.job.step(DELAYS_PER_SAMPLE) else {
             self.training = Some(t);
@@ -515,6 +546,34 @@ impl Listener {
         Some(self.equalised(n)? + self.feedback(n, &self.decided))
     }
 
+    /// Follow the line: symbol `n` came out as `z` and was decided `value`.
+    /// Before it is recorded, so the feedback is what `z` was made with.
+    fn track(&mut self, n: usize, z: f64, value: f64) {
+        if n < self.track_from {
+            return;
+        }
+        if n.is_multiple_of(KEPT_EVERY) {
+            if self.kept.len() == KEPT {
+                self.kept.pop_front();
+            }
+            self.kept.push_back((n, self.w.clone(), self.p1.clone()));
+        }
+        let at = self.base + n + self.delay;
+        let heard = |j: usize| at.checked_sub(j).map_or(0.0, |i| self.y[i]);
+        let said = |k: usize| n.checked_sub(1 + k).and_then(|i| self.decided.get(i)).copied().unwrap_or(0.0);
+        let error = value - z;
+        let forward: f64 = (0..self.w.len()).map(|j| heard(j).powi(2)).sum();
+        // Not on silence or our own echo: a quarter of TRN1u's power at least.
+        if forward < 0.25 * self.level * self.w.len() as f64 || !error.is_finite() {
+            return;
+        }
+        let back: f64 = (0..self.p1.len()).map(|k| said(k).powi(2)).sum::<f64>().max(1.0);
+        let (fs, bs) = (TRACK * error / forward, TRACK * error / back);
+        let w: Vec<f64> = self.w.iter().enumerate().map(|(j, w)| w + fs * heard(j)).collect();
+        let p1: Vec<f64> = self.p1.iter().enumerate().map(|(k, p)| p + bs * said(k)).collect();
+        (self.w, self.p1) = (w, p1);
+    }
+
     fn record(&mut self, n: usize, value: f64) {
         self.decided.truncate(n);
         self.decided.resize(n, 0.0);
@@ -538,7 +597,9 @@ impl Listener {
             match self.modulation(n) {
                 Modulation::TwoPoint => {
                     let bit = z < 0.0;
-                    self.record(n, if bit { -1.0 } else { 1.0 });
+                    let value = if bit { -1.0 } else { 1.0 };
+                    self.track(n, z, value);
+                    self.record(n, value);
                     match self.trn1u_end {
                         None => {
                             // Still TRN1u while decisions follow its signs.
@@ -577,7 +638,9 @@ impl Listener {
                     let top = (1u8 << (k - 1)) - 1;
                     let magnitude = (((z.abs() * scale - 1.0) / 2.0).round().max(0.0) as u8).min(top);
                     let negative = z < 0.0;
-                    self.record(n, trn2u_level(magnitude, negative, eight));
+                    let value = trn2u_level(magnitude, negative, eight);
+                    self.track(n, z, value);
+                    self.record(n, value);
                     let sign = negative ^ self.negative;
                     self.negative = negative;
                     for i in 0..k - 1 {
@@ -850,7 +913,16 @@ impl Listener {
         matches!(self.phase, Phase::Trained)
     }
 
+    /// B1u and data are precoded, and Ru has two levels: none of it is TRN2u's
+    /// four, and an equaliser that followed those decisions was no use to the
+    /// next renegotiation. Held from here until [`Listener::switch_trn2u`].
+    pub fn hold_tracking(&mut self) {
+        self.track_from = usize::MAX;
+    }
+
     pub fn switch_trn2u(&mut self, from: usize, eight: bool) {
+        // Not before: a renegotiation's R-bar-u comes first, on two levels.
+        self.track_from = from;
         self.segments.retain(|(at, _)| *at < from);
         self.segments.push((from, Modulation::Trn2u { eight }));
         if self.next > from {
@@ -863,6 +935,12 @@ impl Listener {
             }
             self.decided.truncate(from);
             self.next = from;
+            while self.kept.back().is_some_and(|(n, ..)| *n > from) {
+                self.kept.pop_back();
+            }
+            if let Some((_, w, p1)) = self.kept.back() {
+                (self.w, self.p1) = (w.clone(), p1.clone());
+            }
         }
         self.descrambler = Scrambler::new(Mode::Answer);
         self.decide();
@@ -924,9 +1002,45 @@ mod tests {
         assert_eq!(spread.channel, once.channel);
         assert!(spread_bits.len() > 300, "{} bits", spread_bits.len());
         assert_eq!(spread_bits, once_bits);
-        // Four regularisations of at most EQUALISER delays, one a sample.
+        // Four regularisations of at most EQUALISER delays.
         let took = trained_at.unwrap() - began.unwrap();
-        assert!(took <= RATIOS.len() * (EQUALISER + 1), "trained {took} samples after TRN1u was in");
+        assert!(took <= RATIOS.len() * (EQUALISER + 1) * SAMPLES_PER_DELAY, "trained {took} samples after TRN1u was in");
+    }
+
+    #[test]
+    fn a_far_clock_off_by_60_ppm_is_followed_through_cpt() {
+        let mut sender = Sender::new();
+        let mut tx = vec![0.0; 200];
+        tx.extend(ru(384, false));
+        tx.extend(ru(24, true));
+        tx.extend(sender.trn1u(TRAIN + 600));
+        let bits: Vec<bool> = (0..40_000).map(|i| (i * 7 + i / 3) % 5 < 2).collect();
+        tx.extend(sender.two_point(&bits));
+        // Band-limited interpolation at a clock 60 ppm slow: 2.4 symbols by the end.
+        let line = |n: usize| -> f64 {
+            let t = n as f64 * (1.0 - 60e-6);
+            let c = t.floor() as isize;
+            (c - 24..=c + 24)
+                .filter(|&k| k >= 0 && (k as usize) < tx.len())
+                .map(|k| {
+                    let x = t - k as f64;
+                    let sinc = if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+                    tx[k as usize] * sinc * (0.5 + 0.5 * (std::f64::consts::PI * x / 25.0).cos())
+                })
+                .sum::<f64>() * 2800.0
+        };
+        let mut listener = Listener::new(crate::v90::ucode::Law::Mu, 0);
+        let mut heard = Vec::new();
+        for n in 0..tx.len() - 100 {
+            listener.push_linear(line(n));
+            heard.extend(listener.take_bits());
+        }
+        // The last 5000 bits read, wherever they start.
+        let tail = &heard[heard.len() - 5000..];
+        let best = (bits.len() - 5400..=bits.len() - 5000)
+            .map(|at| tail.iter().zip(&bits[at..]).filter(|(a, b)| a != b).count())
+            .min().unwrap();
+        assert!(best == 0, "{best} of the last 5000 bits wrong");
     }
 
     #[test]

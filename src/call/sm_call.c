@@ -690,6 +690,11 @@ static void bm_poll(sm_call_t *c, int n)
     const char *ph = bm_phase(c->bm);
     int ep = bm_ec_phase(c->bm);
 
+    /* Already ended this step (the server side closed): the engine is still
+       connected, and reading that as data mode again undid every hang-up. */
+    if (c->phase == SM_CALL_HANGUP)
+        return;
+
     if (c->v22_ec)
         ec_link_service(c, n, "Bell 103");
 

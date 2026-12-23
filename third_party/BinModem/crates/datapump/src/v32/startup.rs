@@ -860,6 +860,20 @@ mod timing {
     /// holds a 100 ppm cable at its negotiated rate, and 1280 drops it to a
     /// retrain one step down.
     pub const SEGMENT_TRN_LONG: u64 = 4096;
+    /// The answering modem's second segment, before R3, on a telephone call.
+    ///
+    /// The canceller learned the line in the first and is held through this
+    /// one (`training_echo`), so of 5.2.3's two purposes only the far end's
+    /// equaliser is left, trained once already. V.32bis 6, Note 4: a network's
+    /// own echo cancellers want 650 ms, which is this. As long as the first,
+    /// it was another second of a start-up for nothing: over 252 calls on the
+    /// acceptance harness's telephone lines (12 seeds) 4096 and this failed
+    /// the same four.
+    pub const SEGMENT_TRN_SECOND: u64 = 1560;
+    /// The round trip that says a telephone call: 100 ms. Nearer than that is
+    /// a cable between two sound cards, whose clocks a receiver does follow
+    /// better for the longer segment.
+    pub const TELEPHONE: u64 = 240;
     /// Scrambled ones before data may flow (5.4.1 e, 5.4.2).
     pub const SETTLE: u64 = 128;
     /// The latest an R3 could still be on its way, once the round trip is
@@ -1246,6 +1260,9 @@ impl Startup {
         // network echo. 0 or unset, the default, derives the length instead.
         if let Some(symbols) = trn_override() {
             return symbols;
+        }
+        if self.trained && self.round_trip > timing::TELEPHONE {
+            return timing::SEGMENT_TRN_SECOND;
         }
         let near = (ECHO_SPAN_MS * super::BAUD / 1000.0) as u64;
         if self.round_trip > near {
@@ -2813,6 +2830,18 @@ mod tests {
         assert!(reflection.delay.abs_diff(delay) < 64);
         assert!(modem.echo_return_loss() > 15.0);
     }
+    #[test]
+    fn the_second_training_segment_is_short_on_a_telephone_call_only() {
+        let mut startup = Startup::new(Role::Answering, 0, 16_000.0);
+        for (round_trip, first, second) in [(10, 1280, 1280), (96, 4096, 4096), (912, 4096, 1560), (1797, 4638, 1560)] {
+            startup.round_trip = round_trip;
+            startup.trained = false;
+            assert_eq!(startup.training_symbols(), first, "{round_trip}");
+            startup.trained = true;
+            assert_eq!(startup.training_symbols(), second, "{round_trip}");
+        }
+    }
+
     #[test]
     fn echo_search_handles_seven_hundred_ms_round_trip() {
         let mut modem = Modem::new(Role::Answering,
