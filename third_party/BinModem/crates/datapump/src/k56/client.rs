@@ -1551,7 +1551,7 @@ mod tests {
 
     impl Call {
         fn new(net: Network) -> Self {
-            let settings = Settings { band: Band::new(SymbolRate::S3200, false), top: server::TOP, top_upstream: 13 };
+            let settings = Settings { band: Band::new(SymbolRate::S3200, false), top: server::TOP, top_upstream: 13, round_trip: 0.0, echoed_block: false, retrains: 0 };
             Self { net, server: server::Modem::new(settings), client: Modem::new(FS, &info1a()), up: Vec::new(), ticks: 0, echo: None, burst: None }
         }
 

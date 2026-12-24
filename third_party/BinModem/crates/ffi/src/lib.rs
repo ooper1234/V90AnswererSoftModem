@@ -3761,13 +3761,13 @@ fn start_error_control(&mut self) {
 
     /// V.8 bis selected K56flex: V.8 then agreed V.34, and phase 2's
     /// INFO1a says K56flex when the client's INFO1c accepts it.
-    fn start_k56(&mut self) {
+    fn start_k56(&mut self, echoed_block: bool) {
         self.v90_origin = self.samples;
         let habits = match std::env::var("V90_TRN1D").ok().and_then(|v| v.parse::<f64>().ok()) {
             Some(trn1d) if trn1d > 0.0 => v90::digital::Habits { trn1d, ..v90::digital::Habits::LIVE_SERVER },
             _ => v90::digital::Habits::LIVE_SERVER,
         };
-        let modem = v90::startup::Digital::k56(0.0).with_habits(habits);
+        let modem = v90::startup::Digital::k56(0.0).with_habits(habits).for_echoed_block(echoed_block);
         self.v8_receive_tail.clear();
         eprintln!("BinModem: V.8 bis selected K56flex: answering with K56flex on offer");
         self.stage = Stage::V90(Box::new(modem));
@@ -3930,7 +3930,8 @@ fn start_error_control(&mut self) {
                     v8line::Status::Agreed(Modulation::V34Duplex) => {
                         self.lapm_declared = lapm;
                         if self.want_v90 && m.k56_agreed() {
-                            self.start_k56();
+                            let echoed_block = m.k56_echoed_block();
+                            self.start_k56(echoed_block);
                         } else if self.want_v90 && x2_enabled() && m.x2_offered() {
                             self.start_x2();
                         } else {

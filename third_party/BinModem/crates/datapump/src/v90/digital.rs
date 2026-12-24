@@ -78,6 +78,18 @@ const R_BAR_TRIES: u32 = 3;
 /// INFO1a lands near 21 s on a real line, and phase 4 starts at 14 s of it.
 const PHASE4_FLOOR: f64 = 12.0;
 
+/// Seconds with no S after a reversal that came too soon to answer J'd, and
+/// after a round trip from J'd, that make it the analogue modem's S-bar all
+/// the same.
+///
+/// 9.3.2.7 has S go on until J'd is detected. A PCTel HSP56 sends the 128T
+/// and 16T of every other S (heard on 2026-12-24, its S-bar 53 ms after J'd
+/// on a line 0.52 s there and back): the reversal was set aside, the one
+/// that ended the DIL taken for the first, and the call trained twice for
+/// 20 s before V.34. A false reversal has the S it was found in going on
+/// after it, and a modem that waits for J'd has answered by then.
+const EARLY_S_BAR: f64 = 0.3;
+
 /// How long R is held before each R-bar-i after the first, so that what
 /// reaches the far end is the pair of signals and not a longer run of one.
 const R_BAR_GUARD: f64 = 0.1;
@@ -98,6 +110,11 @@ const EARLY_MP_ACK_TRIP: f64 = 0.5;
 /// 1.1 s late. Where the early Ed reached it, in its own time after its first
 /// CP: 0.14 s and 0.25 s, data mode; 0.22 s and 0.55 s, tone A at once.
 const EARLY_ED_TRIP: f64 = 0.9;
+/// The same once a phase 4 of this call has come to nothing after the
+/// modem's CP, so that its gap from CPt is known: an Agere and a Broadcom
+/// (D-Modem's harness, 2026-12-24) give up 0.8 s after their first CP as the
+/// CX93001 does, which no Ed that answers CP' makes in time from here on.
+const EARLY_ED_AGAIN_TRIP: f64 = 0.75;
 /// When the early Ed is to reach the modem, in its own time. After it sent
 /// its CPt: data mode at 3.27, 3.28 and 3.29 s; tone A at 3.19 (twice), 3.24
 /// and 3.57 s (2026-11-15, round trips 1.02 to 1.19 s). The Ed leaves this
@@ -1068,6 +1085,7 @@ pub struct Modem {
     /// the modem has shown on this call (kept across start-ups by the caller).
     cpt_heard_at: Option<u64>,
     cpt_to_cp: Option<f64>,
+    start_failed: bool,
     /// The longest run of ones the E search has come to, when, and how many
     /// E sequences have been read whole.
     e_near: usize,
@@ -1085,6 +1103,9 @@ pub struct Modem {
     /// When Jd began, and whether an S too soon to answer it was mentioned.
     jd_at: u64,
     early_s_said: bool,
+    /// A reversal of the analogue modem's S too soon to answer J'd, while no
+    /// S has been heard since: see [`EARLY_S_BAR`].
+    early_s_bar: Option<u64>,
     s_deadline: Option<u64>,
     /// The analogue modem's S and S-bar, which begin or answer a rate
     /// renegotiation (9.6.1.2); whether S-bar has been heard in this one.
@@ -1176,6 +1197,7 @@ impl Modem {
             first_cp_at: None,
             cpt_heard_at: None,
             cpt_to_cp: None,
+            start_failed: false,
             e_near: 0,
             e_near_at: 0,
             e_read: 0,
@@ -1186,6 +1208,7 @@ impl Modem {
             jd_listening: false,
             jd_at: 0,
             early_s_said: false,
+            early_s_bar: None,
             s_deadline: None,
             s_watch: SWatch::default(),
             far_s_bar: false,
@@ -1891,6 +1914,7 @@ impl Modem {
                     self.say("the analogue modem's S is here: Jd' going out");
                     self.stage = Stage::AwaitFirstReversal;
                     self.dil_asked_at = self.now;
+                    self.early_s_bar = None;
                 } else if self.s_deadline.is_some_and(|at| self.now > at) {
                     // "... it shall initiate a retrain."
                     self.s_deadline = None;
@@ -1898,6 +1922,18 @@ impl Modem {
                     self.say("no S within 5100 ms of TRN1d, Jd repeated over it: retrain");
                     self.wants_retrain = true;
                 }
+            }
+            Stage::AwaitFirstReversal
+                if self.early_s_bar.is_some_and(|at| {
+                    let since = |from: u64| self.now.saturating_sub(from) as f64 / FS;
+                    since(at) > EARLY_S_BAR && since(self.dil_asked_at) > self.settings.round_trip + EARLY_S_BAR
+                }) =>
+            {
+                self.early_s_bar = None;
+                self.say("no S since that reversal: it was the analogue modem's S-bar, sent without waiting for Jd'");
+                self.stage = Stage::AwaitSecondReversal;
+                self.dil_asked_at = self.now;
+                self.rx.hunt();
             }
             Stage::Phase4Cp if self.clearing => {
                 if self.source.out == Out::Mp && self.source.mps_sent >= CLEARDOWN_MPS {
@@ -2010,7 +2046,8 @@ impl Modem {
                 }
                 self.s_heard = true;
             }
-            Heard::S => {}
+            // The S is still there: what turned over was not its S-bar.
+            Heard::S => self.early_s_bar = None,
             Heard::Reversal { at } => self.reversal(at),
             Heard::Trained { snr_db } => {
                 if self.stage == Stage::Training {
@@ -2064,6 +2101,9 @@ impl Modem {
             // the analogue modem's S read as reversing. Keep listening.
             self.say(format!("a reversal {:.0} ms after it was asked for, sooner than a round trip: not the answer",
                 self.now.saturating_sub(self.dil_asked_at) as f64 * 1000.0 / FS));
+            if self.stage == Stage::AwaitFirstReversal && self.source.after_jd_prime == Out::Dil {
+                self.early_s_bar = Some(self.now);
+            }
             self.rx.hunt();
             return;
         }
@@ -2404,14 +2444,29 @@ impl Modem {
     /// On a long round trip, MP' from the start; on a very long one, an Ed
     /// ahead of the CP as well, `after` seconds from now.
     fn arm_long_trip(&mut self, after: f64) {
-        let trip = self.line_round_trip.unwrap_or(0.0);
+        let trip = self.long_trip();
         if trip >= EARLY_MP_ACK_TRIP && std::env::var("V90_EARLY_MP_ACK").as_deref() != Ok("0") {
             self.source.mp_ack = true;
             self.say(format!("round trip {:.2} s: MP' from the start", trip));
         }
-        if trip >= EARLY_ED_TRIP && std::env::var("V90_EARLY_ED").as_deref() != Ok("0") {
+        let least = if self.start_failed && self.cpt_to_cp.is_some() && !self.renegotiating { EARLY_ED_AGAIN_TRIP } else { EARLY_ED_TRIP };
+        if trip >= least && std::env::var("V90_EARLY_ED").as_deref() != Ok("0") {
             self.early_ed_at = Some(self.samples(after));
         }
+    }
+
+    /// The line there and back: what the echo canceller measured, or on a
+    /// line that sends nothing back, phase 2's figure once a start-up has
+    /// failed. Not before: MP' ahead of the CP is not 9.4.1.3's order, and a
+    /// Courier over 0.5 s and this engine's own client over 1.2 s, which wait
+    /// for the ordinary one, were the worse for it (2026-12-24).
+    fn long_trip(&self) -> f64 {
+        self.line_round_trip.unwrap_or(if self.start_failed { self.settings.round_trip } else { 0.0 })
+    }
+
+    /// A start-up of this call has come to nothing before data mode.
+    pub fn set_start_failed(&mut self) {
+        self.start_failed = true;
     }
 
     /// Ed ahead of the CP on a very long round trip (see
@@ -2430,7 +2485,7 @@ impl Modem {
         self.ed_at = Some(self.now);
         self.ed_tries = 1;
         self.source.change(Out::Ed);
-        self.say(format!("round trip {:.2} s: Ed ahead of the CP{}", self.line_round_trip.unwrap_or(0.0),
+        self.say(format!("round trip {:.2} s: Ed ahead of the CP{}", self.long_trip(),
             if self.source.hold_ed { ", held until it comes" } else { ", B1d straight after" }));
     }
 
@@ -2452,9 +2507,7 @@ impl Modem {
                 // 2026-11-15 over SignalWire, 1.0 s round trip). MP' from the
                 // start costs nothing: the modem only learns sooner that this
                 // end has what it needs, and data mode still waits for CP'.
-                // The echo canceller's measured trip, not phase 2's estimate:
-                // only a line known to be long is treated as one.
-                let trip = self.line_round_trip.unwrap_or(0.0);
+                let trip = self.long_trip();
                 self.cpt_heard_at = Some(self.now);
                 self.arm_long_trip(early_ed_after_cpt(trip, self.cpt_to_cp));
                 self.source.change(Out::RiBar);
@@ -2516,7 +2569,7 @@ impl Modem {
             self.ed_early = false;
             // On a very long trip the Ed after this MP' goes early too, and
             // the CPs already on their way are given the trip to stop.
-            let trip = self.line_round_trip.unwrap_or(0.0);
+            let trip = self.long_trip();
             if trip >= EARLY_ED_TRIP && std::env::var("V90_EARLY_ED").as_deref() != Ok("0") {
                 self.early_ed_at = Some(self.samples(ED_AFTER_MP_AGAIN));
                 self.first_cp_at = Some(self.samples(trip));
@@ -2864,6 +2917,29 @@ mod tests {
         assert_eq!(m.stage,Stage::Phase4Cpt);
     }
 
+    /// A PCTel sends S-bar without waiting for J'd; the S that goes on says
+    /// a reversal was not one.
+    #[test]
+    fn an_early_s_bar_counts_once_the_s_has_stopped() {
+        use crate::v34::info::{Info1aPcm,Info1c,SymbolRate};
+        let asked=Info1aPcm{md_length:0,uinfo:79,upstream:SymbolRate::S3200,frequency_offset:None};
+        for s_goes_on in [false,true] {
+            let mut m=Modem::new(Settings::new(Law::Mu,&Info1c::default(),&asked,0.522,true));
+            m.stage=Stage::SendJd;m.source.start(Out::Jd);m.stage_step();
+            m.now+=(m.settings.round_trip*FS) as u64;
+            m.heard(Heard::S);m.stage_step();
+            m.source.after_jd_prime=Out::Dil;
+            let jd_prime=m.now;
+            m.now=jd_prime+(0.053*FS) as u64;
+            m.reversal(m.now);
+            if s_goes_on {m.heard(Heard::S);}
+            m.now=jd_prime+(0.6*FS) as u64;m.stage_step();
+            assert_eq!(m.stage,Stage::AwaitFirstReversal,"before a modem that waits for J'd can have answered");
+            m.now=jd_prime+(0.83*FS) as u64;m.stage_step();
+            assert_eq!(m.stage,if s_goes_on {Stage::AwaitFirstReversal} else {Stage::AwaitSecondReversal});
+        }
+    }
+
     /// The DIL goes out straight after J'd, so the S-bar that ends it answers
     /// nothing that crossed the line since the first: the analogue modem only
     /// has to read the DIL and send S for 128T (9.3.2.8). Over a 1.2 s round
@@ -3131,21 +3207,44 @@ mod tests {
     /// its CP reached us 3.0 s after its CPt, so an MP' sent only on
     /// hearing it reached the modem at +3.5 s, and the modem sent tone A at
     /// +3.3 to +3.6 s (calls 3 and 4 after pcmup46). On a long round trip
-    /// the MP that follows TRN2d is MP' from the start.
+    /// the MP that follows TRN2d is MP' from the start. With no echo on the
+    /// line to measure it by, phase 2's round trip says as much, but only once
+    /// the ordinary exchange has failed: an Agere over 0.9 s reached no data
+    /// mode by that one, and others need it (2026-12-24).
     #[test]
     fn a_long_round_trip_sends_mp_prime_from_the_start() {
         use crate::v34::info::{Info1aPcm, Info1c, SymbolRate};
         let asked = Info1aPcm { md_length:0, uinfo:79, upstream:SymbolRate::S3200, frequency_offset:None };
         let mask=(1u128<<88)-1;
         let cpt = Cp { data_mode:false, drn:9, upstream_rates:0x1fff, constellations:vec![mask], ..Cp::default() };
-        for (trip, measured, early) in [(1.02, true, true), (0.35, true, false), (1.02, false, false)] {
+        for (trip, measured, failed, early) in [(1.02, true, false, true), (0.35, true, true, false),
+            (1.02, false, false, false), (1.02, false, true, true), (0.35, false, true, false)] {
             let mut m = Modem::new(Settings::new(Law::Mu, &Info1c::default(), &asked, trip, true));
             if measured { m.set_line_round_trip(trip); }
+            if failed { m.set_start_failed(); }
             m.stage = Stage::Phase4Cpt;
             m.source.start(Out::Ri);
             m.heard_cp(cpt.clone());
             assert_eq!(m.stage, Stage::Phase4Cp);
             assert_eq!(m.source.mp_ack, early, "round trip {trip} s, measured {measured}");
+        }
+    }
+
+    /// Under [`EARLY_ED_TRIP`] the Ed waits for the CP, until a phase 4 of the
+    /// call has failed after one.
+    #[test]
+    fn a_failed_phase_4_brings_the_early_ed_to_a_shorter_line() {
+        use crate::v34::info::{Info1aPcm, Info1c, SymbolRate};
+        let asked = Info1aPcm { md_length:0, uinfo:79, upstream:SymbolRate::S3200, frequency_offset:None };
+        let cpt = Cp { data_mode:false, drn:9, upstream_rates:0x1fff, constellations:vec![(1u128<<88)-1], ..Cp::default() };
+        for (trip, failed, early) in [(0.82, false, false), (0.82, true, true), (0.70, true, false), (0.95, false, false)] {
+            let mut m = Modem::new(Settings::new(Law::Mu, &Info1c::default(), &asked, trip, true));
+            if failed { m.set_start_failed(); }
+            m.set_cpt_to_cp(2.586);
+            m.stage = Stage::Phase4Cpt;
+            m.source.start(Out::Ri);
+            m.heard_cp(cpt.clone());
+            assert_eq!(m.early_ed_at.is_some(), early, "{trip} s, failed {failed}");
         }
     }
 

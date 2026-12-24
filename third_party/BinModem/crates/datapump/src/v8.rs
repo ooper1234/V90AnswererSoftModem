@@ -145,6 +145,16 @@ const IDENTICAL: u32 = 2;
 /// settles on the whole sequences it did deliver.
 const TORN_IN_A_ROW: u32 = 4;
 
+/// Seconds after CJ's second octet at which its third is over, heard or not.
+///
+/// A Conexant HSF stops its carrier with the third octet's last bit, so what
+/// arrives here is `00 00 80` (at some phases of the call `00 00` and a
+/// framing error), and JM then went on until it hung up: seen on 2026-12-24
+/// with its driver 7.80.02.06 in D-Modem's harness. No menu has two zero
+/// octets in a row, so two of them are CJ already; what is left of 8.2.3's
+/// "all 3 octets" is to let the third go by, ten bits and a little over.
+const CJ_CUT: f64 = 0.040;
+
 /// What the procedure has decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -249,6 +259,9 @@ pub struct Modem {
     outgoing: Vec<u8>,
     /// Zero octets of CJ seen so far (8.2.3 wants all three).
     cj: usize,
+    /// Zero octets heard in a row, and the seconds since the last of them:
+    /// see [`CJ_CUT`].
+    zeros: (usize, f64),
     /// The JM this end answered with, to repeat as it was.
     sent_jm: Option<Menu>,
     /// Whether this answering modem offers U.S. Robotics x2 to a caller that
@@ -269,6 +282,8 @@ pub struct Modem {
     k56_bis: bool,
     /// Whether V.8 bis selected K56flex: V.8 follows, then K56flex.
     k56_agreed: bool,
+    /// The MS that agreed it handed our own block back.
+    k56_echoed: bool,
     /// How long ANSam goes on unanswered: 8.2.2's five seconds, or a V.92
     /// modem-on-hold's T1 (9.10.2.1).
     ansam_for: f64,
@@ -311,6 +326,7 @@ impl Modem {
             far_menu: None,
             outgoing: Vec::new(),
             cj: 0,
+            zeros: (0, 0.0),
             sent_jm: None,
             x2: false,
             fax_aside: false,
@@ -322,6 +338,7 @@ impl Modem {
             bis: None,
             k56_bis: false,
             k56_agreed: false,
+            k56_echoed: false,
             ansam_for: timing::ANSAM,
         }
     }
@@ -446,6 +463,8 @@ impl Modem {
     /// Whether V.8 bis selected K56flex, so that V.8 follows and then
     /// K56flex.
     pub fn k56_agreed(&self)->bool {self.k56_agreed}
+    /// Whether its MS handed our own block back ([`crate::k56::ns::echoes_block`]).
+    pub fn k56_echoed_block(&self)->bool {self.k56_echoed}
     /// Whether the V.8 bis offer is K56flex's.
     pub fn k56_bis(&self)->bool {self.k56_bis}
     pub fn training_role(&self)->Role {self.role}
@@ -546,7 +565,7 @@ impl Modem {
                     }
                     *self=next;
                 }
-                Output::StartK56(role)=> {
+                Output::StartK56(role,echoed)=> {
                     let menu=self.menu;
                     let mut next=Self::new(role,menu.function,menu.modulations,self.fs);
                     next.menu=menu;
@@ -556,6 +575,7 @@ impl Modem {
                     next.menu.access=None;
                     next.k56_bis=true;
                     next.k56_agreed=true;
+                    next.k56_echoed=echoed;
                     if role==Role::Answering {
                         next.quick_connect=self.quick_connect.take();
                         next.quick_rx=self.quick_rx.take();
@@ -586,6 +606,7 @@ impl Modem {
                 let errors=rx.framing_errors();
                 let octet=rx.feed(handshake_line);
                 if rx.framing_errors()!=errors {q.reset_reception();}
+                q.heard_after_ansam(self.elapsed);
                 if let Some(octet)=octet {q.octet(octet,self.menu.protocol==Protocol::Lapm);}
                 if q.active() {return self.quick_step(handshake_line);}
             }
@@ -602,6 +623,7 @@ impl Modem {
         self.ansam_held = if self.answer.is_ansam() { self.ansam_held + dt } else { 0.0 };
         self.plain_held = if self.answer.is_plain() { self.plain_held + dt } else { 0.0 };
         let octet = self.rx.feed(line);
+        self.zeros.1 += dt;
         // A character whose stop bit was not a mark. Clause 5 runs a sequence
         // octet against octet with nothing between them, so a framing error
         // means the framer spent the rest of that character, and usually the
@@ -660,6 +682,12 @@ impl Modem {
                 self.cj,
                 self.state
             );
+        }
+
+        if octet == 0 {
+            self.zeros = (self.zeros.0 + 1, 0.0);
+        } else if self.zeros.0 < 2 || octet == v8::SYNC_MENU {
+            self.zeros = (0, 0.0);
         }
 
         // The synchronisation octet that ends one sequence begins the next
@@ -915,7 +943,8 @@ impl Modem {
                 // detected and all 3 octets of CJ have been received", and may
                 // be "terminated without any requirement to complete a current
                 // JM sequence".
-                if self.cj >= v8::CJ.len() {
+                let cut = self.zeros.0 >= 2 && self.zeros.1 >= CJ_CUT;
+                if self.cj >= v8::CJ.len() || cut {
                     self.outgoing.clear();
                     self.tx.set_transmitting(false);
                     self.enter(State::Handover);
@@ -1186,6 +1215,34 @@ mod tests {
         let heard = heard.expect("no menu was acted on");
         assert_eq!(heard.protocol, Protocol::Lapm, "{heard:?}");
         assert!(heard.access.is_some(), "{heard:?}");
+    }
+
+    /// A caller whose carrier stops before CJ's last bits, as a Conexant HSF's.
+    #[test]
+    fn a_cj_cut_short_by_its_sender_still_ends_jm() {
+        const FS: f64 = 8000.0;
+        for cut_bits in [0.0, 1.0, 2.0, 3.0] {
+            let mut caller = Modem::new(Role::Calling, CallFunction::Data, all(), FS);
+            let mut answerer = Modem::new(Role::Answering, CallFunction::Data, all(), FS);
+            let (mut to_a, mut to_c) = (0.0, 0.0);
+            let (mut cj_from, mut done) = (None, None);
+            for n in 0..(12.0 * FS) as usize {
+                let c = caller.step(to_c);
+                to_c = answerer.step(to_a);
+                if cj_from.is_none() && matches!(caller.state, State::SendingCj) {
+                    cj_from = Some(n);
+                }
+                // What CM left unsent goes first: 30 bits are CJ's own.
+                let left = caller.tx.pending_bits() as f64 + caller.outgoing.len() as f64 * 10.0;
+                let gone = cj_from.is_some() && left < cut_bits;
+                to_a = if gone { 0.0 } else { c };
+                if matches!(answerer.state, State::Handover | State::Done(_)) {
+                    done = Some(n);
+                    break;
+                }
+            }
+            assert!(done.is_some(), "JM went on for ever with {cut_bits} bits of CJ missing");
+        }
     }
 
     /// A tear belongs to the sequence it fell in and to no other.

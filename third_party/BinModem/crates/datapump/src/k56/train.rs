@@ -101,6 +101,9 @@ pub struct Training {
     trn2b_length: Option<usize>,
     /// TRN2B's least length: [`TRN2B`], longer when MP goes again.
     trn2b_min: usize,
+    /// TRN2A starts `+ - - +`: see [`Self::with_known_start`].
+    known_start: bool,
+    silence_1: usize,
 }
 
 impl Default for Training {
@@ -129,7 +132,36 @@ impl Training {
             mp_at: 0,
             trn2b_length: None,
             trn2b_min: TRN2B,
+            known_start: false,
+            silence_1: SILENCE_1,
         }
+    }
+
+    /// The whole training `later` symbols later, for a retrain: a client that
+    /// missed our Js because of where its blocks fell on R1 misses it again
+    /// from the same place. An SM56 did at 2 of 12 alignments of the line,
+    /// three trainings out of three.
+    pub fn starting_later(mut self, later: usize) -> Self {
+        self.silence_1 = SILENCE_1 + later;
+        self
+    }
+
+    /// TRN2A's first four signs `+ - - +` whatever the scrambler holds, for
+    /// an SM56 ([`super::ns::echoes_block`]).
+    ///
+    /// It finds TRN2A from the end of R2's R-bar, by the first fall of a sum
+    /// that is all but the same at R-bar's last symbol and TRN2A's first
+    /// (D-Modem's `docs/dsp/k56flex-details.md`, "The second sync of the
+    /// client"). A symbol out, it reads the running sum's signs for the
+    /// data's, never finds MARK and sends no MP. With the scrambler's own
+    /// signs it came through on 4 of 12 alignments of the line on
+    /// 2026-12-24. The two scrambled symbols are data bits chosen to come
+    /// out so, so its descrambler is right again 23 bits on. Not for the
+    /// others: a client that trains on the known sequence would train on a
+    /// wrong one.
+    pub fn with_known_start(mut self, known: bool) -> Self {
+        self.known_start = known;
+        self
     }
 
     /// A renegotiation the client asked for: R2 from the next symbol, at one
@@ -273,7 +305,7 @@ impl Training {
     pub fn advance(&mut self) {
         loop {
             let length = match self.segment {
-                Segment::Silence1 => Some(SILENCE_1),
+                Segment::Silence1 => Some(self.silence_1),
                 Segment::R1 | Segment::R2 => Some(R),
                 Segment::Trn1a => Some(TRN1A),
                 Segment::Trn1b => Some(TRN1B),
@@ -396,6 +428,10 @@ impl Training {
                 let positive = if even { self.gpa.bit(23) } else { self.sum_sign() };
                 self.summed(TRN1B_LEVELS[bits as usize], positive)
             }
+            Segment::Trn2a if self.known_start && (self.at == 0 || self.at == 2) => {
+                let taps = self.gpa.bit(4) != self.gpa.bit(22);
+                self.level_symbol(u32::from((self.at == 0) != taps))
+            }
             Segment::Trn1c | Segment::Trn2a => self.level_symbol(1),
             Segment::Js => {
                 if self.alt.is_multiple_of(2) {
@@ -438,6 +474,34 @@ mod tests {
     fn send(t: &mut Training, n: usize) {
         while t.at < n {
             t.next_symbol();
+        }
+    }
+
+    #[test]
+    fn a_known_start_is_plus_minus_minus_plus_and_leaves_the_rest_alone() {
+        // Silence 2 of any length: the start is the same.
+        for known in [false, true] {
+            let mut t = Training::new().with_known_start(known);
+            run_to(&mut t, Segment::Silence2);
+            t.heard_j(0, true);
+            run_to(&mut t, Segment::Trn2a);
+            // The client's descrambler, from a register that held nothing.
+            let mut client = Gpa::default();
+            let mut signs = Vec::new();
+            for n in 0..TRN2A {
+                let code = t.next_symbol().expect("TRN2A");
+                assert_eq!(code & 0x7f, LEVEL);
+                if n < 4 {
+                    signs.push(code & 0x80 != 0);
+                }
+                if n % 2 == 0 {
+                    let bit = client.descramble(code & 0x80 != 0);
+                    assert!(bit || n < 2 * (2 + 23), "a one lost at {n}");
+                }
+            }
+            if known {
+                assert_eq!(signs, [true, false, false, true]);
+            }
         }
     }
 

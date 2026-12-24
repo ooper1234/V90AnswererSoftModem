@@ -75,6 +75,20 @@ pub fn block(message: &Message) -> Option<&[u8]> {
     None
 }
 
+/// Whether `ms` hands a server's block back, all but the version octet, as
+/// SM56's does: the client whose TRN2A has to start as
+/// [`super::train::Training::with_known_start`] says.
+///
+/// D-Modem tells it by the block's 7 octets, which are its own CL's; to this
+/// CL's 9 SM56 answers with 9, `09 b5 02 00 94 81 83 03 46 e0` (heard on
+/// 2026-12-24). A Rockwell client's block, and BinModem's, is its own.
+pub fn echoes_block(ms: &Message) -> bool {
+    let but_version = |b: &[u8]| b.iter().enumerate().filter(|(i, _)| *i != 7).map(|(_, o)| *o).collect::<Vec<_>>();
+    block(ms).is_some_and(|theirs| {
+        [&CL[6..], &CL_SHORT[5..]].iter().any(|ours| but_version(ours) == but_version(theirs))
+    })
+}
+
 /// What this server makes of an MS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -133,6 +147,9 @@ mod tests {
         // SM56 echoing our 0x43: 0x03, version 2.
         let echo = parse(&[0x11, 0xc9, 0x80, 0x80, 0x80, 0x07, 0xb5, 0x02, 0x00, 0x94, 0x81, 0x83, 0x03]);
         assert_eq!(judge(&echo), Verdict::Accept);
+        let heard = parse(&[0x11, 0xc9, 0x80, 0x80, 0x80, 0x09, 0xb5, 0x02, 0x00, 0x94, 0x81, 0x83, 0x03, 0x46, 0xe0]);
+        assert_eq!(judge(&heard), Verdict::Accept);
+        assert!(echoes_block(&sm56) && echoes_block(&echo) && echoes_block(&heard) && !echoes_block(&real));
     }
 
     #[test]

@@ -136,7 +136,8 @@ pub enum Output {
     Sample(f64),
     Start(Role),
     /// V.8 bis selected K56flex: V.8 follows, then K56flex.
-    StartK56(Role),
+    /// K56flex, and whether the MS had [`crate::k56::ns::echoes_block`].
+    StartK56(Role, bool),
     QuickConnect {lapm:bool,ucode:u8},
     Fallback,
 }
@@ -224,7 +225,7 @@ impl Answerer {
                     if sel.answer {"this end is"} else {"the far end is"});
                 // 9.9: the station that received the MS answers what follows.
                 let role=if sel.answer {Role::Answering} else {Role::Calling};
-                if self.k56 && sel.k56() {Output::StartK56(role)} else {Output::Start(role)}
+                if self.k56 && sel.k56() {Output::StartK56(role, crate::k56::ns::echoes_block(&sel.ms))} else {Output::Start(role)}
             }
             Status::Failed(why)=> {self.done=true;eprintln!("V.8bis: gave up: {why}");Output::Fallback}
         }
@@ -292,7 +293,7 @@ mod tests {
             let heard = up.pop_front().unwrap();
             match server.step(heard) {
                 Output::Sample(v) => down.push_back(v),
-                Output::StartK56(role) => { started = Some(role); break; }
+                Output::StartK56(role, _) => { started = Some(role); break; }
                 other => panic!("server gave {other:?}"),
             }
             let c = caller.step(down.pop_front().unwrap());

@@ -186,9 +186,10 @@ fn todays_canceller(touch: impl Fn(&mut EchoCanceller)) -> u64 {
     digest.0
 }
 
-/// Recorded on the canceller as it was before it could follow drift, at
-/// d7b914b, in both a debug and a release build.
-const TODAY: u64 = 0xe256_edd2_ab32_732f;
+/// Recorded on this fork's canceller, whose fit and guards are not BinModem's
+/// at d7b914b (0xe256_edd2_ab32_732f there): `src/echo.rs` has not changed
+/// since the fork was put in this repository.
+const TODAY: u64 = 0x7ab1_22ba_d667_157a;
 
 #[test]
 fn with_drift_left_alone_the_canceller_is_the_one_it_always_was() {

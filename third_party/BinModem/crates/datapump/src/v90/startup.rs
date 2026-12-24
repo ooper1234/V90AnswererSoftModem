@@ -27,6 +27,10 @@ const V90_RETRAINS: u32 = 2;
 /// K56flex retrains in a row before the call ends, and the seconds of data
 /// mode that forget them (D-Modem's server ends the call after 4).
 const K56_RETRAINS: u32 = 3;
+/// K56flex trainings that came to nothing, on a call that has not connected,
+/// before phase 2 says V.34 instead: some 8 s each, of the 50 s or so a
+/// calling modem waits for the whole of it.
+const K56_STARTS: u32 = 2;
 const K56_FORGET: f64 = 2.0;
 
 /// Failed V.92 PCM upstream start-ups in one call before it stops being
@@ -387,6 +391,8 @@ pub struct Digital {
     k56: Option<k56::server::Modem>,
     /// Whether V.8 bis agreed K56flex, so that phase 2 offers it.
     offers_k56: bool,
+    /// The client's MS handed our own block back ([`Self::for_echoed_block`]).
+    k56_echoed: bool,
     /// K56flex retrains the client asked for in a row, and in all, and
     /// samples of data mode since the last.
     k56_retrains: u32,
@@ -486,6 +492,7 @@ impl Digital {
             k56_data: 0,
             k56_renegotiations: 0,
             k56_failed: false,
+            k56_echoed: false,
         }
     }
 
@@ -514,6 +521,13 @@ impl Digital {
         .with_training_rate(16_000.0);
         server.offers_k56 = true;
         server
+    }
+
+    /// The client's MS handed our own block back
+    /// ([`k56::ns::echoes_block`]).
+    pub fn for_echoed_block(mut self, echoed: bool) -> Self {
+        self.k56_echoed = echoed;
+        self
     }
 
     /// Whether K56flex is on offer.
@@ -931,6 +945,10 @@ impl Digital {
                     self.notes.push("K56flex: too many retrains in a row".to_owned());
                     self.k56_failed = true;
                 } else {
+                    if !self.connected_once && self.k56_retrains >= K56_STARTS {
+                        self.notes.push("K56flex: no training came through; V.34 instead".to_owned());
+                        self.v34.decline_k56();
+                    }
                     self.v34.restart_phase2();
                 }
             }
@@ -1024,6 +1042,9 @@ impl Digital {
                 band: crate::v34::qam::Band::new(info1a.call_to_answer, info1a.probed.high_carrier),
                 top: k56::server::TOP,
                 top_upstream: 14,
+                round_trip: p2.round_trip().unwrap_or(0.0),
+                echoed_block: self.k56_echoed,
+                retrains: self.k56_retrains,
             };
             self.notes.push("K56flex: INFO1a said K56flex; the K56flex training follows".to_owned());
             self.k56 = Some(k56::server::Modem::new(settings));
@@ -1101,6 +1122,9 @@ impl Digital {
             }
             if let Some(gap) = self.cpt_to_cp {
                 modem.set_cpt_to_cp(gap);
+            }
+            if self.failed_starts > 0 && !self.connected_once {
+                modem.set_start_failed();
             }
             self.v90 = Some(modem);
         }

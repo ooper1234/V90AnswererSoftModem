@@ -694,8 +694,9 @@ impl Listener {
     /// from `from` on are dropped and read again; those before it stay. The
     /// descrambler starts from zero as the sender's scrambler does.
     /// Su on the samples as they arrive. Su has period 6 and is half a
-    /// period from itself turned over, so nearly all its power is at a
-    /// sixth of the symbol rate; the last 6 samples' phasor there, turned
+    /// period from itself turned over, so its power is all at a sixth and at
+    /// a half of the symbol rate: as 8.5.6 defines it, a third and two
+    /// thirds. The last 6 samples' phasor at the sixth, turned
     /// back by the sample count, stands still while Su lasts, at any
     /// sampling phase and through any linear path. A half-symbol move turns
     /// it 30 degrees, which the reference follows; Su to S̄u turns it 180.
@@ -710,7 +711,7 @@ impl Listener {
         /// between a whole symbol's extension without a turn (0.5) and with
         /// one (-0.5).
         const TURNED: f64 = -0.25;
-        if n < 6 {
+        if n < 9 {
             return;
         }
         let (mut re, mut im) = (0.0, 0.0);
@@ -721,8 +722,12 @@ impl Listener {
         }
         let power = (re * re + im * im) / 36.0;
         let energy: f64 = (n - 5..=n).map(|m| self.y[m] * self.y[m]).sum::<f64>() / 6.0;
-        // Su's in-band power is about a third of its sample power.
-        let loud = energy > FLOOR && power > 0.15 * energy;
+        // A sixth of the sample power on a path that carries 4 kHz as well as
+        // the rest, and more where it does not. A Conexant HSF's Su has more
+        // of it at 4 kHz still (2026-12-24), so a weaker phasor counts where
+        // the samples are half a period from themselves turned over.
+        let uneven: f64 = (n - 5..=n).map(|m| (self.y[m] + self.y[m - 3]).powi(2)).sum::<f64>() / 6.0;
+        let loud = energy > FLOOR && (power > 0.15 * energy || (power > 0.02 * energy && uneven < 0.08 * energy));
         let (rr, ri) = self.su_ref;
         let r2 = rr * rr + ri * ri;
         if !loud {
@@ -1047,6 +1052,42 @@ mod tests {
     fn ru_and_its_reversal_are_the_table_patterns() {
         assert_eq!(ru(12, false), [1., 1., 1., -1., -1., -1., 1., 1., 1., -1., -1., -1.]);
         assert_eq!(ru(6, true), [-1., -1., -1., 1., 1., 1.]);
+    }
+
+    #[test]
+    fn su_is_followed_on_a_path_that_carries_4_khz_whole() {
+        // 9.5.2.1.7: Su 144T, S-bar-u 24.5T, then Su again. A Conexant HSF's
+        // (2026-12-24), as it reached the codec: after its half symbol a
+        // fourteenth of its power is in the phasor at 1333 Hz.
+        let sent = |n: usize| {
+            let (low, high, angle) = match n {
+                0..144 => (0.9, 0.5, 0.0),
+                144..168 => (0.9, 0.5, std::f64::consts::PI),
+                _ => (0.9, 1.55, 0.5),
+            };
+            let half = if n % 2 == 0 { 1.0 } else { -1.0 };
+            let half = if (144..168).contains(&n) { -half } else { half };
+            1000.0 * (low * (std::f64::consts::TAU * n as f64 / 6.0 + angle).cos() + high * half)
+        };
+        let mut l = Listener::new(crate::v90::ucode::Law::Mu, 0);
+        l.listen_su();
+        for n in 0..600 {
+            l.y.push(sent(n));
+            l.watch_su(n);
+        }
+        let turns = l.take_su_turns();
+        assert!(matches!(turns[..], [SuTurn::ToBar(a), SuTurn::ToSu(b)] if (140..152).contains(&a) && (164..176).contains(&b)), "{turns:?}");
+
+        // Something else as loud, with no Su in it, is not one.
+        let mut l = Listener::new(crate::v90::ucode::Law::Mu, 0);
+        l.listen_su();
+        let mut seed = 1u32;
+        for n in 0..20_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            l.y.push(((seed >> 16) as f64 / 32768.0 - 1.0) * 3000.0);
+            l.watch_su(n);
+        }
+        assert!(l.take_su_turns().is_empty());
     }
 
     #[test]

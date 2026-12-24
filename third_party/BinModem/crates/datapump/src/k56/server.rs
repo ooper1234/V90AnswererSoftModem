@@ -49,7 +49,10 @@ const ECHO_ARRIVED: f64 = 0.5;
 /// took some 11 s from INFO1a to data.
 const STARTUP: f64 = 30.0;
 /// The client's J24 after silence 2 began: D-Modem's 3 s, after which R2
-/// goes anyway ("Phase 4", D-Modem's waits).
+/// goes anyway ("Phase 4", D-Modem's waits). Our Js has to get there and the
+/// J back first, so the line's round trip is on top of it: on a 500 ms line
+/// an SM56's J came 3.05 s after silence 2 began, 50 ms after R2 had gone
+/// without it.
 const J_WAIT: f64 = 3.0;
 /// The client's MP after TRN2B began: D-Modem's 8 s.
 const MP_WAIT: f64 = 8.0;
@@ -66,6 +69,10 @@ const MP_RECENT: f64 = 0.5;
 const RESEND_TRN2B: usize = 16_000;
 /// A renegotiation's, from the client's S.
 const RENEGOTIATION: f64 = 8.0;
+/// Symbols each training starts later than the one before
+/// ([`Training::starting_later`]). Not 5: a codec at 9600 Hz takes 6 samples
+/// to them, and stands on the same phase of the line again.
+const RETRY_LATER: usize = 3;
 /// The fastest downstream: rate code 13, 56000 bit/s.
 pub const TOP: usize = 12;
 
@@ -101,6 +108,12 @@ pub struct Settings {
     pub top: usize,
     /// The fastest upstream rate to agree, as a multiple of 2400.
     pub top_upstream: u8,
+    /// The line there and back, seconds, as phase 2 measured it.
+    pub round_trip: f64,
+    /// The client's MS handed our own block back ([`super::ns::echoes_block`]).
+    pub echoed_block: bool,
+    /// Retrains before this training.
+    pub retrains: u32,
 }
 
 /// The K56flex server, phase 3 on.
@@ -170,7 +183,9 @@ impl Modem {
             r1_from: None,
             status: Status::Running,
             deadline: Some(((STARTUP * FS) as u64, "the K56flex start-up did not finish")),
-            training: Training::new(),
+            training: Training::new()
+                .with_known_start(settings.echoed_block)
+                .starting_later(RETRY_LATER * settings.retrains as usize),
             in_training: true,
             encoder: None,
             frame: VecDeque::with_capacity(FRAME),
@@ -315,7 +330,9 @@ impl Modem {
             self.r1_from = Some(self.now);
         }
         self.rx.feed(input);
-        if matches!(self.stage, Stage::Data | Stage::RenegotiationS) && self.retrain_watch.feed(input, FS) {
+        // In the training as in data mode: a client that did not find our Js
+        // or our MARK sends tone B, and waits for the answer to it.
+        if self.stage != Stage::Finished && self.retrain_watch.feed(input, FS) {
             // V.34 11.5: tone B from the call modem. Phase 2 again, and the
             // whole training after it ("Retrain").
             self.note("the client's tone B: a retrain".to_owned());
@@ -347,7 +364,7 @@ impl Modem {
             match self.training.segment() {
                 Segment::Silence2 if self.training.awaits_j() => {
                     self.silence_2 += 1;
-                    if self.silence_2 as f64 > J_WAIT * FS {
+                    if self.silence_2 as f64 > (J_WAIT + self.settings.round_trip) * FS {
                         self.note("no J24 from the client: R2 anyway, with no pad".to_owned());
                         self.training.heard_j(0, true);
                     }
@@ -760,7 +777,7 @@ mod tests {
     use crate::v34::info::SymbolRate;
 
     fn settings() -> Settings {
-        Settings { band: Band::new(SymbolRate::S3200, false), top: TOP, top_upstream: 13 }
+        Settings { band: Band::new(SymbolRate::S3200, false), top: TOP, top_upstream: 13, round_trip: 0.0, echoed_block: false, retrains: 0 }
     }
 
     /// With nothing from the client the training runs to silence 2, waits 3

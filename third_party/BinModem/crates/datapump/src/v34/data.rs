@@ -753,6 +753,12 @@ const SEARCH_COST: f64 = 1.0;
 /// grid units squared: one and a half inversions' worth.
 const SEARCH_MARGIN: f64 = 6.0;
 
+/// Most the dearest quarter of a search may cost over the cheapest, as a
+/// ratio, for its reading of the pattern to be forgiven a place. A search
+/// that began before the data did costs far more there, and what it reads
+/// there of the pattern is chance.
+const SEARCH_EVEN: f64 = 2.0;
+
 /// Searches that find nothing before the signal is taken not to be data mode
 /// as expected.
 const SEARCHES: usize = 4;
@@ -778,6 +784,8 @@ struct Trial {
     phase: usize,
     metrics: Vec<f64>,
     cost: f64,
+    /// The same, a quarter of the search at a time.
+    quarters: [f64; 4],
 }
 
 /// Finds where data mode's frames are, in symbols picked up part way through:
@@ -858,7 +866,7 @@ impl Acquirer {
         self.read = [0, 0];
         self.trials = (0..2)
             .flat_map(|pairing| (0..self.half_frame()).map(move |phase| (pairing, phase)))
-            .map(|(pairing, phase)| Trial { pairing, phase, metrics: vec![0.0; states], cost: 0.0 })
+            .map(|(pairing, phase)| Trial { pairing, phase, metrics: vec![0.0; states], cost: 0.0, quarters: [0.0; 4] })
             .collect();
     }
 
@@ -877,7 +885,9 @@ impl Acquirer {
             let table: Vec<f64> = branches(&self.subsets, &near).iter().map(|b| b.0).collect();
             for trial in self.trials.iter_mut().filter(|t| t.pairing == pairing) {
                 let free = n % half_frame == trial.phase;
-                trial.cost += step(&mut trial.metrics, &table, code, free, None);
+                let cost = step(&mut trial.metrics, &table, code, free, None);
+                trial.cost += cost;
+                trial.quarters[4 * n / length] += cost;
             }
             self.read[pairing] += 1;
         }
@@ -922,7 +932,7 @@ impl Acquirer {
 
     /// Where in the pattern of inversions a trial's first free place is: read
     /// off its best path, and fitted to the pattern with no more than one of
-    /// the places misread.
+    /// the places misread, and none if the search was not all of a piece.
     fn pattern_at(&self, trial: &Trial) -> Option<usize> {
         let (length, half_frame, code) = (self.length(), self.half_frame(), self.params.code);
         let mut metrics = vec![0.0; code.states()];
@@ -949,7 +959,10 @@ impl Acquirer {
         };
         let mut fits: Vec<(usize, usize)> = (0..halves).map(|offset| (misread(offset), offset)).collect();
         fits.sort_unstable();
-        (fits[0].0 <= 1 && fits[1].0 >= fits[0].0 + 2).then_some(fits[0].1)
+        let cheapest = trial.quarters.iter().copied().fold(f64::MAX, f64::min);
+        let dearest = trial.quarters.iter().copied().fold(0.0, f64::max);
+        let forgiven = usize::from(dearest <= SEARCH_EVEN * cheapest);
+        (fits[0].0 <= forgiven && fits[1].0 >= fits[0].0 + 2).then_some(fits[0].1)
     }
 }
 
@@ -1173,6 +1186,25 @@ mod tests {
                 assert!(got.windows(middle.len()).any(|w| w == middle), "{rate:?} {primary} {code:?} from {start}: {} bits and not those", got.len());
             }
         }
+    }
+
+    /// A Broadcom's E went unread (D-Modem's harness, 2026-12-24), and the
+    /// search that began in its CP' and ran on into its data came by chance
+    /// to a turn of the pattern one place out: hundreds of damaged frames,
+    /// over a 38 dB line. These are the symbols it read, in thousandths.
+    #[test]
+    fn a_search_begun_before_the_data_does_not_settle_on_a_wrong_place() {
+        let p = params(SymbolRate::S3200, 26_400, Code::States16, false, false);
+        let mut acquirer = Acquirer::new(p);
+        let mut read = 0;
+        for line in include_str!("before_data.txt").lines() {
+            let (re, im) = line.split_once(' ').expect("two numbers");
+            let part = |s: &str| s.parse::<f64>().expect("a number") / 1000.0;
+            let outcome = acquirer.feed(Complex::new(part(re), part(im)));
+            assert!(matches!(outcome, Acquired::Searching), "{outcome:?}");
+            read += 1;
+        }
+        assert_eq!((read, acquirer.failed), (8 * p.framing.p * p.framing.j + 1, 1), "one search, come to nothing");
     }
 
     #[test]

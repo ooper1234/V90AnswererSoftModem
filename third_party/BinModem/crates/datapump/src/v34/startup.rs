@@ -240,6 +240,12 @@ impl Modem {
         self.phase2.decline_pcm();
     }
 
+    /// Offer K56flex no more in this call: see
+    /// [`phase2::Modem::decline_k56`].
+    pub fn decline_k56(&mut self) {
+        self.phase2.decline_k56();
+    }
+
     /// Start phase 2 again as a retrain, from wherever this start-up is.
     /// V.92: offer PCM upstream no more in this call.
     pub fn decline_pcm_upstream(&mut self) {

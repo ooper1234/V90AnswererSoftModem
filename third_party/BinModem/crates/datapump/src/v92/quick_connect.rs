@@ -42,6 +42,9 @@ pub struct Answerer {
     tone_held: u64,
     round_trip: f64,
     delayed_reply: bool,
+    /// The longest the line can be there and back, by when QC1a came: see
+    /// [`Self::heard_after_ansam`].
+    longest_trip: f64,
     v8bis_ack: bool,
     /// Whether QC2a (inside V.8 bis) is answered. When it is not, the V.8
     /// controller drops V.8 bis and plays ANSam, and a V.92 caller that hears
@@ -59,7 +62,7 @@ impl Answerer {
             answer: answer_pcm(law,level).expect("valid level"), answer_position: 0,
             tone: ToneDetector::new(980.0,30.0,fs),
             neighbour: ToneDetector::new(1180.0,30.0,fs), tone_held: 0,
-            round_trip: 0.0, delayed_reply:false, v8bis_ack:false, answer_v8bis:true }
+            round_trip: 0.0, longest_trip: 0.0, delayed_reply:false, v8bis_ack:false, answer_v8bis:true }
     }
 
     /// Octets already decoded by the ordinary low-band V.21 receiver.
@@ -96,6 +99,11 @@ impl Answerer {
             eprintln!("V.92 QC2a received: QTS Ucode {ucode}, not answered (QC in V.8 bis is off); ANSam next, for QC1a");
             return;
         }
+        // QC2a answers CRe, not ANSam: nothing timed says how long the line
+        // is, so the reply gets the whole of what a long one may take. An
+        // SM56 over 900 ms was given up on here, and its TONEq then taken for
+        // V.21's mark: 300 bit/s (2026-12-24).
+        self.longest_trip=1.5;
         let levels=[61,62,63,66,67,70,71,74,75,78,79,82,83,86,87];
         let Some(code)=levels.iter().position(|&v|v==ucode) else {return;};
         let byte=(u8::from(lapm)<<2)|(((code>>3) as u8&1)<<3)
@@ -121,12 +129,27 @@ impl Answerer {
             self.round_trip=seconds.clamp(0.0,1.5);
         }
     }
+    /// ANSam has been going out for `seconds`. 9.2.1.1 has the analogue modem
+    /// hear it for 1 s before QC1a, so what is over that and QC1a's own fifth
+    /// of a second is the most the line can take. It serves the reply's
+    /// deadline alone, and only with no round trip measured: with no echo of
+    /// this end's on the line there is nothing to measure it by before
+    /// ANSpcm, and a Broadcom over a 900 ms line was given up on, its TONEq
+    /// on the way (2026-12-24).
+    pub fn heard_after_ansam(&mut self, seconds: f64) {
+        if self.stage==Stage::Listening {
+            self.longest_trip=self.longest_trip.max((seconds-1.2).clamp(0.0,1.5));
+        }
+    }
     /// Leave QC2a unanswered; QC1a after ANSam is still answered.
     pub fn decline_v8bis_requests(&mut self) {self.answer_v8bis=false;}
     /// Opt-in VoIP extension; the ITU two-second timeout is the default.
     pub fn allow_delayed_reply(&mut self) {self.delayed_reply=true;}
+    fn trip(&self)->f64 {
+        if self.round_trip>0.0 {self.round_trip} else {self.longest_trip}
+    }
     fn reply_deadline(&self)->f64 {
-        if self.delayed_reply {(1.0+0.075+816.0/8000.0+self.round_trip+0.350).clamp(2.0,3.0)}
+        if self.delayed_reply {(1.0+0.075+816.0/8000.0+self.trip()+0.350).clamp(2.0,3.0)}
         else {2.0}
     }
     pub fn active(&self) -> bool { self.stage != Stage::Listening }
@@ -403,6 +426,18 @@ mod tests {
                 assert_eq!(restarted,onset>2.0);
             }
         }
+    }
+
+    #[test]
+    fn a_line_with_no_echo_gets_its_deadline_from_when_qc1a_came() {
+        for (ansam,trip,deadline) in [(2.2,0.0,2.527),(1.3,0.0,2.0),(2.2,0.3,2.0),(9.0,0.0,3.0)] {
+            let mut a=Answerer::new(8000.0,Law::Mu,0);
+            a.allow_delayed_reply();a.set_round_trip(trip);a.heard_after_ansam(ansam);
+            assert!((a.reply_deadline()-deadline).abs()<0.001,"{ansam} {trip}: {}",a.reply_deadline());
+        }
+        let mut plain=Answerer::new(8000.0,Law::Mu,0);
+        plain.heard_after_ansam(2.2);
+        assert_eq!(plain.reply_deadline(),2.0,"the ITU's 2 s unless asked for more");
     }
 
     #[test]

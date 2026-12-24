@@ -413,6 +413,8 @@ pub struct Modem {
     x2_until: Option<u64>,
     /// Whether this answering modem offers K56flex, which V.8 bis agreed.
     k56: bool,
+    /// K56flex offered no more: see [`Self::decline_k56`].
+    k56_declined: bool,
     /// Whether the client's INFO1c accepted K56flex and our INFO1a said so.
     k56_flagged: bool,
     /// A call modem whose INFO1c says it takes K56flex: a K56flex client
@@ -495,6 +497,7 @@ impl Modem {
             x2_marker: None,
             x2_until: None,
             k56: false,
+            k56_declined: false,
             k56_flagged: false,
             k56_client: false,
         }
@@ -619,6 +622,7 @@ impl Modem {
         modem.pcm_upstream_offer = self.pcm_upstream_offer;
         modem.v92 = self.v92;
         modem.k56 = self.k56;
+        modem.k56_declined = self.k56_declined;
         modem.k56_client = self.k56_client;
         if modem.v92_negotiated() && modem.role == Role::Call {
             modem.allow_hold();
@@ -659,6 +663,12 @@ impl Modem {
     /// (9.2.2.1.9 leaves the choice to the analogue modem).
     pub fn decline_pcm(&mut self) {
         self.pcm_declined = true;
+    }
+
+    /// K56flex's trainings came to nothing: V.34's INFO1a from here on, which
+    /// a K56flex client goes on with V.34 after (the facts, "Phase 2").
+    pub fn decline_k56(&mut self) {
+        self.k56_declined = true;
     }
 
     /// This end's INFO0 as it goes out: INFO0d from a digital modem.
@@ -1167,7 +1177,7 @@ impl Modem {
                         self.info1a_pcm = Info1aPcm::from_bits(&bits);
                         bits
                     }
-                    _ if self.k56 && info1c.frequency_offset.is_some_and(|f| (f - K56_OFFSET).abs() < 0.001) => {
+                    _ if self.k56 && !self.k56_declined && info1c.frequency_offset.is_some_and(|f| (f - K56_OFFSET).abs() < 0.001) => {
                         let mut info1a = self.settle(&info1c);
                         if info1c.probed[SymbolRate::S3200.index() as usize].max_rate > 0 {
                             info1a.call_to_answer = SymbolRate::S3200;
