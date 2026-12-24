@@ -34,6 +34,8 @@ int sm_bitq_push_byte(sm_bitq_t *q, uint8_t byte);
 /* Pop one bit; returns -1 when empty. */
 int sm_bitq_pop(sm_bitq_t *q);
 
+#define SM_DEFRAMER_SIZE (512 * 1024)
+
 /* Deframer: consumes a bit stream and assembles bytes. */
 typedef struct {
     int state;                        /* 0=idle 1=data 2=stop */
@@ -41,10 +43,14 @@ typedef struct {
     int byte;
     int prev;                         /* previous bit, for start edge detect */
     /* Bursts land whole: bm_service hands up everything a 20 ms frame held
-       before the drain runs, which is 84 bytes at 33600 bit/s. The old 64
-       overflowed and the flush-on-full dropped every byte held. */
-    uint8_t out[4096];
+       before the drain runs. That is 84 bytes at 33600 bit/s as they are on
+       the line, but V.44 can make tens of kilobytes of them (16 KB of
+       repeating text crossed in 408 octets). LAPM has acknowledged them all,
+       so they must be kept: 4096 was too few for a Conexant HSF's upload. */
+    uint8_t out[SM_DEFRAMER_SIZE];
+    int out_at;                       /* where what waits begins */
     int out_len;
+    uint64_t dropped;                 /* bytes there was no room for */
     uint64_t framing_errors;
     uint64_t bytes_out;
 } sm_deframer_t;

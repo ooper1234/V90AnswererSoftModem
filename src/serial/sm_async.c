@@ -54,18 +54,21 @@ int sm_bitq_pop(sm_bitq_t *q)
 
 void sm_deframer_init(sm_deframer_t *d)
 {
-    memset(d, 0, sizeof(*d));
+    /* All but out[], which is large and only read up to out_len. */
+    d->state = 0;
+    d->nbits = 0;
+    d->byte = 0;
     d->prev = 1;
+    d->out_at = 0;
+    d->out_len = 0;
+    d->dropped = 0;
+    d->framing_errors = 0;
+    d->bytes_out = 0;
 }
 
 void sm_deframer_bit(sm_deframer_t *d, int bit)
 {
     bit &= 1;
-
-    /* Flush the accumulated output before it can overflow. The caller is
-       expected to drain frequently (once per audio frame). */
-    if (d->out_len >= (int) sizeof(d->out))
-        d->out_len = 0;
 
     switch (d->state)
     {
@@ -94,8 +97,16 @@ void sm_deframer_bit(sm_deframer_t *d, int bit)
         d->prev = bit;
         if (bit == 1)
         {
+            if (d->out_at > 0 && d->out_at + d->out_len >= (int) sizeof(d->out))
+            {
+                memmove(d->out, d->out + d->out_at, (size_t) d->out_len);
+                d->out_at = 0;
+            }
+            /* Full: what is held stays, and the new byte is the one lost. */
             if (d->out_len < (int) sizeof(d->out))
-                d->out[d->out_len++] = (uint8_t) d->byte;
+                d->out[d->out_at + d->out_len++] = (uint8_t) d->byte;
+            else
+                d->dropped++;
             d->bytes_out++;
         }
         else
@@ -113,9 +124,9 @@ int sm_deframer_take(sm_deframer_t *d, uint8_t *dst, int len)
         len = d->out_len;
     if (len > 0)
     {
-        memcpy(dst, d->out, (size_t) len);
-        memmove(d->out, d->out + len, (size_t) (d->out_len - len));
+        memcpy(dst, d->out + d->out_at, (size_t) len);
         d->out_len -= len;
+        d->out_at = d->out_len ? d->out_at + len : 0;
     }
     return len;
 }

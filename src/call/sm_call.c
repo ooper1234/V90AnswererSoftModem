@@ -188,13 +188,14 @@ static int b103_v42(void)
 #endif
 
 /* LAPM has already acknowledged these bytes. A physical retrain must not
-   discard them at the DTE boundary or reset their async framing. */
+   discard them at the DTE boundary or reset their async framing, and nor may
+   the start of data mode: a caller's first frame can come a chunk or two
+   before that, and it waits in the deframer until PPP is there to take it. */
 static int retains_validated_rx(sm_call_t *c)
 {
 #ifdef SM_HAVE_BM
-    return c->ppp_started
-           && ((c->bm && bm_error_control(c->bm))
-               || (c->v22_ec && bm_ec_link_phase((bm_ec_link *) c->v22_ec) == 2));
+    return (c->bm && bm_error_control(c->bm))
+           || (c->v22_ec && bm_ec_link_phase((bm_ec_link *) c->v22_ec) == 2);
 #else
     (void)c;
     return 0;
@@ -504,8 +505,10 @@ static void pump_ppp(sm_call_t *c)
     /* Modem RX -> selector/BBS, pppd, or echo. */
     if (c->phase == SM_CALL_DATA || retains_validated_rx(c))
     {
-        uint8_t tmp[256];
-        int limit = (int) sizeof(tmp);
+        /* PPP takes all the relay has room for: 256 each 20 ms was 12800
+           octets a second, less than a compressed upload can bring. */
+        uint8_t tmp[sizeof(c->ppy_out)];
+        int limit = 256;
         /* LAPM has already acknowledged these bytes. Leave them in the
            deframer until the PPP relay has capacity instead of taking and
            discarding them when a blocked relay fills ppy_out. */
@@ -514,8 +517,7 @@ static void pump_ppp(sm_call_t *c)
             int room;
             ppp_flush(c);
             room = (int) sizeof(c->ppy_out) - c->ppy_out_len;
-            if (limit > room)
-                limit = room;
+            limit = room;
         }
         int n = sm_deframer_take(&c->deframer, tmp, limit);
         int off = 0;

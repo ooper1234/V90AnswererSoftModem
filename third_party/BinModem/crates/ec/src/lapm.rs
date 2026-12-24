@@ -298,6 +298,18 @@ pub struct Lapm {
     unheard_ms: u32,
     /// Time since this end last sent a probe (see [`PROBE_AFTER_MS`]).
     since_probe_ms: u32,
+    /// Whether the peer has ever acknowledged an information field longer
+    /// than [`SAFE_N401`].
+    long_taken: bool,
+    /// The number of the long frame the peer last left out, and how often it
+    /// has left out that one.
+    long_refused: Option<(u8, u32)>,
+    /// What is being sent again was asked for by a REJ, not found missing by
+    /// a poll.
+    rejected: bool,
+    /// The peer takes no long frames whatever its XID said: see
+    /// [`Self::shorten_refused_frames`].
+    long_never: bool,
     /// Milliseconds since the link was made, for the trace.
     clock_ms: u64,
     /// A diagnostic record of frames handed out and N(R)s heard, while set.
@@ -310,6 +322,13 @@ pub struct Lapm {
 /// Long enough that a link carrying our data never needs one, short enough
 /// that a deaf peer shows within a few seconds.
 const PROBE_AFTER_MS: u32 = 3000;
+
+/// The longest information field every far end met so far takes.
+///
+/// A Conexant HSF (driver 7.80.02.06, run in D-Modem's harness, 2026-12-24)
+/// says in XID that it receives 1024 octets, takes 256, and drops 384 and 512
+/// without a reject, so a download to it never got past its first full frame.
+const SAFE_N401: usize = 256;
 
 /// The most T401 will be allowed to grow to.
 ///
@@ -327,6 +346,10 @@ impl Lapm {
             vs: 0,
             va: 0,
             vr: 0,
+            long_taken: false,
+            long_refused: None,
+            rejected: false,
+            long_never: false,
             pending: VecDeque::new(),
             unacked: VecDeque::new(),
             out: VecDeque::new(),
@@ -376,7 +399,7 @@ impl Lapm {
     /// The longest information field and the most outstanding I frames
     /// this end sends, as the XID exchange settled them (V.42 9.2.3, 9.2.4).
     pub fn set_send_limits(&mut self, n401: usize, k: u8) {
-        self.params.n401 = n401.max(1);
+        self.params.n401 = n401.clamp(1, if self.long_never { SAFE_N401 } else { usize::MAX });
         self.params.k = k.clamp(1, MODULUS - 1);
     }
 
@@ -908,8 +931,14 @@ impl Lapm {
         self.heard();
         self.peer_busy = false;
         self.acknowledge(nr);
+        // It rejects on reading a later frame, so if those were all long it
+        // takes long ones and this one was damaged.
+        self.long_taken |= self.unacked.len() > 1
+            && self.unacked.iter().skip(1).all(|(_, info)| info.len() > SAFE_N401);
+        self.rejected = true;
         // Go back to N(R): everything still unacknowledged is sent again.
         self.retransmit_from(nr);
+        self.rejected = false;
         self.answer_poll(pf, kind);
     }
 
@@ -945,7 +974,9 @@ impl Lapm {
             self.heard();
         }
         while self.va != nr {
-            self.unacked.pop_front();
+            if let Some((_, info)) = self.unacked.pop_front() {
+                self.long_taken |= info.len() > SAFE_N401;
+            }
             self.va = (self.va + 1) % MODULUS;
         }
         if self.va == self.vs {
@@ -972,8 +1003,50 @@ impl Lapm {
         }
     }
 
+    /// Send in short frames what a peer that takes no long ones has left out.
+    ///
+    /// V.42 9.2.3 lets a sender use any length up to the N401 agreed, so
+    /// shorter is always allowed. It is done only on the peer's own word: it
+    /// answers, its N(R) says the long frame at V(A) is not taken, it has
+    /// never taken a long one, and either it has left this one out twice or
+    /// a poll finds that there were several and it took none. One damaged frame is not enough,
+    /// since long frames are what keeps the window full on a distant line.
+    ///
+    /// The frames get new contents under numbers already used. That is safe
+    /// because the peer has accepted none of them, and without selective
+    /// reject it keeps none that came after a gap; with it, this is not done.
+    fn shorten_refused_frames(&mut self) -> bool {
+        if self.long_taken || self.srej {
+            return false;
+        }
+        let Some((ns, info)) = self.unacked.front() else { return false };
+        if info.len() <= SAFE_N401 {
+            return false;
+        }
+        let times = match self.long_refused {
+            Some((last, n)) if last == *ns => n + 1,
+            _ => 1,
+        };
+        self.long_refused = Some((*ns, times));
+        let long = self.unacked.iter().filter(|(_, info)| info.len() > SAFE_N401).count();
+        if times < 2 && (long < 3 || self.rejected) {
+            return false;
+        }
+        eprintln!("V.42: the far end takes no frames over {SAFE_N401} octets; sending shorter ones");
+        self.long_never = true;
+        self.params.n401 = self.params.n401.min(SAFE_N401);
+        let data: Vec<u8> = self.unacked.drain(..).map(|(_, info)| info)
+            .chain(self.pending.drain(..)).flatten().collect();
+        self.out.retain(|(frame, _)| !matches!(frame, Frame::I { .. }));
+        self.vs = self.va;
+        self.pre_reset = None;
+        self.stop_timer();
+        self.send_data(&data);
+        true
+    }
+
     fn retransmit_from(&mut self, nr: u8) {
-        if !in_window(self.va, nr, self.vs) {
+        if !in_window(self.va, nr, self.vs) || self.shorten_refused_frames() {
             return;
         }
         // Re-send from the buffer without disturbing V(S): the frames keep the
@@ -1331,6 +1404,92 @@ mod tests {
             to.receive(frame, kind);
         }
         sent
+    }
+
+    /// Carry `data` to a peer that silently drops fields over `takes`, with
+    /// the time a real line would let pass; returns what arrived, the longest
+    /// field sent once that had settled, and the milliseconds it took.
+    fn to_a_peer_taking(takes: usize, data: &[u8], damage: Option<u32>) -> (Vec<u8>, usize, u32) {
+        let (mut a, mut b) = pair();
+        a.set_send_limits(512, DEFAULT_K);
+        a.connect();
+        settle(&mut a, &mut b);
+        a.send_data(data);
+        let (mut got, mut longest, mut n) = (Vec::new(), 0, 0);
+        for ms in 0..60_000 {
+            a.tick(1);
+            b.tick(1);
+            while let Some((frame, kind)) = a.poll_transmit() {
+                if let Frame::I { info, .. } = &frame {
+                    n += 1;
+                    longest = info.len();
+                    if info.len() > takes || damage == Some(n) {
+                        continue;
+                    }
+                }
+                b.receive(frame, kind);
+            }
+            while let Some((frame, kind)) = b.poll_transmit() {
+                a.receive(frame, kind);
+            }
+            got.extend(data_from(&mut b));
+            if got.len() >= data.len() && a.all_acknowledged() {
+                return (got, longest, ms);
+            }
+        }
+        (got, longest, 60_000)
+    }
+
+    #[test]
+    fn a_peer_that_drops_long_frames_gets_short_ones() {
+        // A Conexant HSF, 2026-12-24: XID says 1024 octets, takes 256.
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + (i >> 8)) as u8).collect();
+        for len in [300, 700, 5_000, 20_000] {
+            let (got, longest, ms) = to_a_peer_taking(256, &data[..len], None);
+            assert_eq!(got, data[..len], "{len} octets");
+            assert!(longest <= SAFE_N401);
+            assert!(ms < 10_000, "{len} octets took {ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_short_frame_behind_a_long_one_is_not_lost_or_doubled() {
+        let (mut a, mut b) = pair();
+        a.set_send_limits(512, DEFAULT_K);
+        a.connect();
+        settle(&mut a, &mut b);
+        let data: Vec<u8> = (0..612u32).map(|i| (i % 251) as u8).collect();
+        a.send_data(&data);
+        let mut got = Vec::new();
+        for _ in 0..20_000 {
+            a.tick(1);
+            while let Some((frame, kind)) = a.poll_transmit() {
+                if !matches!(&frame, Frame::I { info, .. } if info.len() > 256) {
+                    b.receive(frame, kind);
+                }
+            }
+            deliver(&mut b, &mut a);
+            got.extend(data_from(&mut b));
+        }
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn one_damaged_long_frame_does_not_shorten_the_rest() {
+        let data = vec![0x5a; 20_000];
+        for hit in [1, 2, 9] {
+            let (got, _, _) = to_a_peer_taking(512, &data, Some(hit));
+            assert_eq!(got, data);
+        }
+        let (mut a, mut b) = pair();
+        a.set_send_limits(512, DEFAULT_K);
+        a.connect();
+        settle(&mut a, &mut b);
+        a.send_data(&vec![1; 512 * 6]);
+        deliver_losing(&mut a, &mut b, Some(0));
+        settle(&mut a, &mut b);
+        assert!(a.all_acknowledged() && a.long_taken && !a.long_never);
+        assert_eq!(a.send_limits().0, 512);
     }
 
     /// Establish a connection, optionally with selective reject agreed. One
