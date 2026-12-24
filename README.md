@@ -4,7 +4,7 @@
 [BinModem](https://github.com/CasualArclamp/BinModem) 1.3.0; fax uses
 BinModem 5.10.0 with a patch. See [License and credits](#license-and-credits).**
 
-*V.92 PCM upstream and the Quick Connect answering side were written for this project by Claude, separately from BinModem's own V.92. They build on BinModem's V.90, V.34, V.8bis and error-correction code.*
+**V.92 PCM upstream and the Quick Connect answering side were written for this project by Claude, separately from BinModem's own V.92. They build on BinModem's V.90, V.34, V.8bis and error-correction code.**
 
 **Run your own 56k dial-up ISP on a Linux box, with no modem hardware.**
 
