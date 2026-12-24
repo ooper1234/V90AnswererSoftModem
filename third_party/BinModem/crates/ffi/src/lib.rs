@@ -4316,6 +4316,17 @@ fn start_error_control(&mut self) {
                     Some(_) => b"V.42 negotiating",
                     None => b"K56flex data",
                 }
+            } else if matches!(&self.stage, Stage::V90(m) if m.is_x2()) {
+                match self.ec.as_ref() {
+                    Some(ec) if ec.is_connected() => match ec.compression_name() {
+                        Some("V.42bis") => b"x2 data / V.42 / V.42bis",
+                        Some("V.44") => b"x2 data / V.42 / V.44",
+                        _ => b"x2 data / V.42",
+                    },
+                    Some(ec) if ec.phase() == EcPhase::Transparent => b"x2 data / transparent",
+                    Some(_) => b"V.42 negotiating",
+                    None => b"x2 data",
+                }
             } else if matches!(&self.stage, Stage::V90(m) if m.is_v90()) {
                 if !v90_error_control() {
                     return self.phase_from_stage();
@@ -8435,6 +8446,33 @@ mod k56_capture_replay {
             Stage::V90(m) => format!("V90 {} k56={}", m.phase(), m.is_k56()),
             Stage::Done => "Done".to_string(),
         }
+    }
+
+    /// An x2 call was logged, and shown on the status page, as V.34
+    /// (2026-12-25): x2 had no name of its own once it was in data.
+    #[test]
+    fn an_x2_call_is_called_x2_once_in_data() {
+        let end = bm_create_v90(1, None, std::ptr::null_mut(), None, std::ptr::null_mut());
+        unsafe { &mut *end }.start_x2();
+        let mut client = datapump::x2::client::Client::from_phase2();
+        let mut up = std::collections::VecDeque::from(vec![0.0f64; 80]);
+        let mut down = up.clone();
+        let mut phase = String::new();
+        for _ in 0..40 * 8000 {
+            let sent = bm_step(end, (up.pop_front().unwrap() * 32767.0) as c_int);
+            down.push_back(f64::from(sent) / 32767.0);
+            up.push_back(client.step(down.pop_front().unwrap()));
+            let a = unsafe { &mut *end };
+            if a.physical_connected {
+                a.copy_phase();
+                phase = std::ffi::CStr::from_bytes_until_nul(&a.phase_buf).unwrap().to_string_lossy().into_owned();
+                if phase.contains("data") {
+                    break;
+                }
+            }
+        }
+        bm_destroy(end);
+        assert!(phase.starts_with("x2 data"), "the call was called {phase:?}");
     }
 
     /// The recorded K56flex call, replayed through the whole answerer.
