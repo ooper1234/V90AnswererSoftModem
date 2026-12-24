@@ -415,6 +415,9 @@ A terminal program (`ATDT5551000`) shows CONNECT, but only a PPP dialler
 gets a network connection. `CONNECT 115200` is the serial port's speed, not
 the line's.
 
+To greet those callers with menus of your own instead, see
+[Make your own BBS](docs/make-a-bbs.md): how it works, with a complete example.
+
 Several modems can call at once: each call runs in its own process with its
 own training, error correction and PPP. Two modems can share one Windows
 connection with [Multilink PPP](scripts/multilink/README.md).
