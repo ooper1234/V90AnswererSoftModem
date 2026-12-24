@@ -562,6 +562,11 @@ impl Modem {
                     if role==Role::Answering {
                         next.quick_connect=self.quick_connect.take();
                         next.quick_rx=self.quick_rx.take();
+                        // What the answering end was set to do with a CM: an
+                        // x2 client that came by V.8 bis got plain V.34
+                        // without it (2026-12-24, BinModem).
+                        next.x2=self.x2;
+                        next.fax_aside=self.fax_aside;
                     }
                     *self=next;
                 }
@@ -1498,6 +1503,52 @@ mod tests {
         assert_eq!(a.status(), Status::Agreed(Modulation::V34Duplex), "answerer: {:?}", a.status());
         assert!(a.x2_offered(), "the x2 offer was not made: {:?}", a.phase());
         assert!(turned, "the carrier never turned");
+    }
+
+    /// BinModem dialling x2, 2026-12-24: its MS chose V.92 and the CM behind
+    /// it was a Courier's, `c1 45 13 10 2a 0d`. V.8 starts afresh after an
+    /// MS, and the x2 offer went with the old one: plain V.34.
+    #[test]
+    fn a_caller_that_came_by_v8bis_is_still_offered_x2() {
+        use crate::v8bis_station::{OnCr, OnMr, Station, Status as BisStatus};
+        use std::collections::VecDeque;
+        use v8::bis::{Data, Identification, Kind, Message};
+        let modes = Modulations::of(&[Modulation::V34Duplex, Modulation::V32bis]);
+        let mut a = Modem::new(Role::Answering, CallFunction::Data, all(), FS)
+            .offering_lapm()
+            .offering_pcm_on(Pcm { digital: true, ..Pcm::default() }, Access { digital: true, ..Access::default() })
+            .offering_k56_v8bis()
+            .offering_x2();
+        let caps = Message::data(
+            Kind::Cl,
+            Identification { v8: true, ack1: true, ..Identification::default() },
+            Data { v42: true, v34: true, v32bis: true, v90_analogue: true, v92_analogue: true, ..Data::default() },
+        );
+        let mut station = Some(Station::calling(caps, FS).replying(OnMr::Ms, OnCr::Crd));
+        let mut c = Modem::new(Role::Calling, CallFunction::Data, modes, FS).offering_lapm();
+        c.menu.access = Some(Access::default());
+        let mut up = VecDeque::from(vec![0.0; (0.020 * FS) as usize]);
+        let mut down = up.clone();
+        let (mut selected, mut turned) = (false, false);
+        for _ in 0..(16.0 * FS) as usize {
+            down.push_back(a.step(up.pop_front().unwrap()));
+            turned |= a.sign < 0.0;
+            let heard = down.pop_front().unwrap();
+            up.push_back(match station.as_mut() {
+                Some(bis) => {
+                    let out = bis.step(heard);
+                    if let BisStatus::Selected(_) = bis.status() {
+                        selected = true;
+                        station = None;
+                    }
+                    out
+                }
+                None => c.step(heard),
+            });
+        }
+        assert!(selected, "V.8 bis came to nothing");
+        assert_eq!(a.status(), Status::Agreed(Modulation::V34Duplex), "answerer: {}", a.phase());
+        assert!(a.x2_offered() && turned, "x2 offered {}, carrier turned {turned}", a.x2_offered());
     }
 
     #[test]
