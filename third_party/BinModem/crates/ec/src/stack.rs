@@ -247,6 +247,8 @@ pub struct Stack {
     offer_v44: bool,
     /// The information field offered to receive, where not V.42's 128.
     offer_n401_receive: Option<u16>,
+    /// `send_more` since the last `flush`.
+    unflushed: bool,
     offer_v42bis: bool,
     /// Whether V.44 goes into this end's own XID command only once the far
     /// end's command has offered it ([`Stack::v44_when_offered`]).
@@ -318,6 +320,8 @@ pub struct Stack {
     /// How long the line takes there and back, where the data pump has said.
     /// Zero where nothing has measured it.
     round_trip_ms: u32,
+    /// The shortest T400, whatever the line ([`Self::waiting_at_least`]).
+    least_t400_ms: u32,
     /// Whether the far end turned out to be talking to this end's terminal
     /// rather than doing V.42.
     heard_text: bool,
@@ -445,22 +449,27 @@ impl Compressor {
         }
     }
 
-    /// Compress, and flush so nothing waits for a better match.
+    /// Compress. The last few characters may be held for a better match until
+    /// `flush`.
+    fn encode(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        match &mut self.codec {
+            Codec::V42bis(c) => c.encoder.encode(data, &mut out),
+            Codec::V44(c) => c.encoder.encode(data, &mut out),
+        }
+        out
+    }
+
+    /// Let go of what `encode` held.
     ///
     /// The terminal has no idea it is being compressed and will sit waiting
     /// for an echo of what it typed; a dictionary coder holding the last few
     /// characters back looks exactly like a hung line.
-    fn encode(&mut self, data: &[u8]) -> Vec<u8> {
+    fn flush(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         match &mut self.codec {
-            Codec::V42bis(c) => {
-                c.encoder.encode(data, &mut out);
-                c.encoder.flush(&mut out);
-            }
-            Codec::V44(c) => {
-                c.encoder.encode(data, &mut out);
-                c.encoder.flush(&mut out);
-            }
+            Codec::V42bis(c) => c.encoder.flush(&mut out),
+            Codec::V44(c) => c.encoder.flush(&mut out),
         }
         out
     }
@@ -499,6 +508,7 @@ impl Stack {
             declared: false,
             offer_v44: true,
             offer_n401_receive: None,
+            unflushed: false,
             v44_when_offered: false,
             offer_v42bis: true,
             v44_limits: None,
@@ -520,6 +530,7 @@ impl Stack {
             xid_retries: 0,
             commanded_without_v44: false,
             round_trip_ms: 0,
+            least_t400_ms: 0,
             heard_text: false,
             late_watch_ms: 0,
             unclaimed: Vec::new(),
@@ -601,7 +612,18 @@ impl Stack {
 
     /// V.42 9.1.1's default, and the line on top of it.
     fn t400_ms(&self) -> u32 {
-        crate::detect::DEFAULT_T400_MS.saturating_add(self.round_trip_ms)
+        crate::detect::DEFAULT_T400_MS.saturating_add(self.round_trip_ms).max(self.least_t400_ms)
+    }
+
+    /// Wait no less than this in the detection phase, for a link whose first
+    /// seconds may not be read. V.42 9.1.1: "Implementations may provide a
+    /// mechanism for the user to set a value different from the default."
+    pub fn waiting_at_least(mut self, t400_ms: u32) -> Self {
+        self.least_t400_ms = t400_ms;
+        if !matches!(self.detect, Detect::Done) {
+            self.detect = Detect::start(self.role, self.t400_ms(), self.declining);
+        }
+        self
     }
 
     /// How long the XID exchange waits after the last command N400 allows it,
@@ -911,7 +933,7 @@ impl Stack {
     /// transmitter never runs dry while the link is up (flags fill the
     /// gaps), so this, not its queue, says the data is out.
     pub fn all_acknowledged(&self) -> bool {
-        self.lapm.all_acknowledged()
+        !self.unflushed && self.lapm.all_acknowledged()
     }
 
     /// Bytes handed down and not yet framed for the line.
@@ -1101,11 +1123,19 @@ impl Stack {
         self.drain();
     }
 
-    /// Queue data from the terminal.
+    /// Queue data from the terminal, all of it on its way at once.
     pub fn send(&mut self, data: &[u8]) {
+        self.send_more(data);
+        self.flush();
+    }
+
+    /// Queue data from the terminal with more right behind it: the compressor
+    /// may hold the end of it until `flush`.
+    pub fn send_more(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
+        self.unflushed = true;
         match &mut self.compression {
             // Decoding only. Nothing has agreed that the far end would read
             // compressed data from this end, and it is reading what is sent
@@ -1118,6 +1148,20 @@ impl Stack {
                 self.lapm.send_data(&out);
             }
             None => self.lapm.send_data(data),
+        }
+    }
+
+    /// No more for now: whatever the compressor held goes too.
+    pub fn flush(&mut self) {
+        if !std::mem::take(&mut self.unflushed) {
+            return;
+        }
+        if let Some(c) = &mut self.compression
+            && !c.speculative
+        {
+            let out = c.flush();
+            self.counts.wire_out += out.len() as u64;
+            self.lapm.send_data(&out);
         }
     }
 
@@ -1942,6 +1986,57 @@ mod tests {
         a.send(b"hello over V.42");
         settle(&mut a, &mut b, 20_000, |_, bit| bit);
         assert_eq!(b.take_received(), b"hello over V.42".to_vec());
+    }
+
+    #[test]
+    fn an_odp_first_readable_after_the_default_wait_is_answered_when_told_to_wait() {
+        // The Sportster's calls of 2026-12-24 at 28 000 bit/s: noise for the
+        // first two seconds of data mode, then its ODP.
+        let run = |patient: bool| {
+            let mut b = Stack::new(Role::Answerer, Params::default()).over_a_round_trip(500);
+            if patient {
+                b = b.waiting_at_least(4000);
+            }
+            let mut seed = 0x2545_f491u32;
+            let mut odp = [0x11u8, 0x91].iter().cycle().flat_map(|&c| {
+                std::iter::once(false).chain((0..8).map(move |k| c >> k & 1 != 0)).chain(std::iter::repeat_n(true, 9))
+            });
+            let mut sent = Vec::new();
+            for i in 0..28_000 * 3 {
+                sent.push(b.next_bit());
+                let bit = if i < 28_000 * 2 {
+                    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+                    seed & 1 != 0
+                } else {
+                    odp.next().unwrap()
+                };
+                b.feed_bit(bit);
+                if i % 28 == 0 {
+                    b.tick(1);
+                }
+            }
+            // "EC", with the start and stop bits round each.
+            let ec: Vec<bool> = b"E".iter().flat_map(|&c| std::iter::once(false).chain((0..8).map(move |k| c >> k & 1 != 0)).chain([true])).collect();
+            (b.phase(), sent.windows(ec.len()).any(|w| w == ec), b.take_received().len())
+        };
+        let (phase, answered, typed) = run(true);
+        assert!(phase != Phase::Transparent && answered, "{phase:?} {answered}");
+        assert_eq!(typed, 0, "noise was handed on as typing");
+        // And without: what happened on those calls.
+        let (phase, answered, _) = run(false);
+        assert_eq!((phase, answered), (Phase::Transparent, false));
+    }
+
+    #[test]
+    fn a_patient_answerer_still_gives_up_on_a_silent_caller() {
+        let mut b = Stack::new(Role::Answerer, Params::default()).waiting_at_least(4000);
+        for ms in 0..4100 {
+            b.next_bit();
+            b.feed_bit(true);
+            b.tick(1);
+            if ms < 3990 { assert_eq!(b.phase(), Phase::Detecting, "{ms}"); }
+        }
+        assert_eq!(b.phase(), Phase::Transparent);
     }
 
     #[test]

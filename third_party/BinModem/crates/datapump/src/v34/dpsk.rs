@@ -155,6 +155,12 @@ impl Transmitter {
         self.pending.len()
     }
 
+    /// Of sequences `length` bits long queued back to back, keep only what is
+    /// left of the one going out: the carrier alone follows it.
+    pub fn finish_current(&mut self, length: usize) {
+        self.pending.truncate(self.pending.len() % length);
+    }
+
     /// Turn the carrier half way round, on the very next sample.
     ///
     /// Tones A and B mark time with their phase reversals (10.1.2.1 and

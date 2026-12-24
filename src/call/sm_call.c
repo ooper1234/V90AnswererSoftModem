@@ -615,7 +615,9 @@ static void pump_ppp(sm_call_t *c)
        in the relay until the modem makes room. Consuming a fixed-size read
        during a long retrain used to discard its tail when txbits filled. */
     {
-        uint8_t tmp[256];
+        /* Each 20 ms. 256 was 12800 octets a second, less than a line
+           carries of a page that compresses well. */
+        uint8_t tmp[1024];
         ssize_t r;
         size_t queued, room;
         if (c->ppp_fd < 0)

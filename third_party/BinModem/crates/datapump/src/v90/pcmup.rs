@@ -17,10 +17,10 @@ use super::ucode::Law;
 use crate::v34::phase2::Role;
 use crate::v34::training::RetrainWatch;
 use crate::v92::phase3::{JaDescriptor, Jp, UpJd};
-use crate::v92::phase4::{self, CpKind, Cpd, Suvd, UpCp, UpInfo};
+use crate::v92::phase4::{self, CpKind, Cpd, Suvd, Suvu, UpCp, UpInfo};
 use crate::v92::upstream::design::{self, Design, Limits, Target};
 use crate::v92::upstream::params::UpParams;
-use crate::v92::upstream::receiver::{Decoding, Receiver};
+use crate::v92::upstream::receiver::{Decoding, Receiver, Warming};
 use crate::v92::upstream::training::{Heard, Listener, SuTurn};
 use crate::v92::PcmUpstreamRequest;
 
@@ -37,12 +37,20 @@ const SU_MEASURE: usize = 96;
 const B1U_FRAMES: usize = 48;
 /// Received samples kept for the data-mode receivers to start from.
 const RECENT: usize = 8192;
-/// Samples a B1u read position catches up by in one sample, beyond the one
-/// that came. Each waits a quarter second to learn its correction and then
-/// has that much to read; twenty of them reading it in one sample was a
-/// stall of tens of milliseconds the line heard. At this pace the backlog
-/// is gone in a few hundredths of a second and never near RECENT.
-const CATCH_UP: usize = 48;
+/// Samples read of what is behind with each one that comes, beyond that one:
+/// by the chosen B1u read position, or by all that are being tried together.
+/// Each waits a quarter second to learn its correction and then has that much
+/// to read; twenty of them reading it in one sample was a stall of tens of
+/// milliseconds the line heard. At this pace the backlog is gone in a few
+/// hundredths of a second and never near RECENT.
+const CATCH_UP: usize = 24;
+/// Data frames of B1u a read position is judged on, the first of them aside.
+const JUDGED: usize = 20;
+/// Samples' worth of learning corrections done with each sample that comes,
+/// over all the read positions. Ten positions going four times over 2000
+/// samples is 80 000: the first time over happens as they arrive, and the
+/// rest is done some 80 ms after the last.
+const WARM_STEPS: usize = 96;
 /// TRN2d's least length in a rate renegotiation, in seconds; V92_RENEG_TRN2D
 /// overrides it. 9.8.1.1.2 bounds TRN2d at 16008T (2.001 s) and sets no
 /// minimum. Ended once TRN2u was measured, it ran 0.83 s in renegotiations
@@ -125,6 +133,21 @@ enum Stage {
     /// Ru-to-R-bar-u transition puts both ends back in Phase 4's exchange.
     Reneg,
     Finished,
+}
+
+/// The silence an analogue modem can ask for in a rate renegotiation (SUVu
+/// bit 32; 9.8.1.1.3, 9.8.1.1.4 and Figure 18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hush {
+    /// None asked for, or over and done with.
+    No,
+    /// Asked for: SUVd' goes out until its SUVu' or E2u, then Ed.
+    Asked,
+    /// Ed has gone or is going, and silence after it, until SUVu comes with
+    /// bit 32 clear.
+    Kept,
+    /// Rt, R-bar-t and SUVd, and phase 4's exchange from its beginning.
+    Over,
 }
 
 /// A data-mode receiver started at one candidate sample.
@@ -397,15 +420,17 @@ pub(super) struct Machine {
     /// The analogue modem's acknowledgement, in SUVu, CPu or E2u.
     acknowledged: bool,
     cpd_at: Option<u64>,
+    hush: Hush,
+    /// When the first whole SUVd' asked for by [`Hush::Asked`] had gone.
+    hush_acked_at: Option<u64>,
     cpd_repeating: bool,
     /// Once both ends have acknowledged: when Ed goes without E2u.
     ed_by: Option<u64>,
     b1u_at: Option<usize>,
     candidates: Vec<Candidate>,
-    /// Receivers warmed, unread, by the sample they warmed from: a read
-    /// position whose receiver would warm on the same samples takes the
-    /// correction from here (the two pair offsets).
-    warmed: Vec<(usize, Receiver)>,
+    /// Corrections being learnt, by the sample they learn from: the read
+    /// positions that share one share what it learns.
+    warmed: Vec<(usize, Warming)>,
     winner: Option<Candidate>,
     /// Bits of B1u still to come out of the winner.
     b1u_left: usize,
@@ -481,6 +506,8 @@ impl Machine {
             last_end: None,
             acknowledged: false,
             cpd_at: None,
+            hush: Hush::No,
+            hush_acked_at: None,
             cpd_repeating: false,
             ed_by: None,
             b1u_at: None,
@@ -1022,12 +1049,15 @@ impl Machine {
             return;
         };
         self.source.r_codes = std::array::from_fn(|i| cp.points(i).last().copied().unwrap_or(0));
+        let trained_on = to_cp(cpt);
+        self.source.rt_codes = std::array::from_fn(|i| trained_on.points(i).last().copied().unwrap_or(0));
         self.source.training = Some(training);
         self.source.mp_ack = false;
         self.source.sending_acknowledged = false;
         self.source.acknowledged = 0;
         self.source.mps_sent = 0;
         self.source.up_once = None;
+        self.source.hush_after_ed = false;
         self.source.up_info = Some(Suvd { silence: false, acknowledge: false }.to_bits());
         // TRN2d until TRN2u is measured and the new CPd designed, and for
         // no less than reneg_trn2d whichever end began it.
@@ -1080,6 +1110,8 @@ impl Machine {
                 self.cpu_at = None;
                 self.suvu_seen = None;
                 self.cpd_at = None;
+                self.hush = Hush::No;
+                self.hush_acked_at = None;
                 self.cpd_repeating = false;
                 self.acknowledged = false;
                 self.ed_by = None;
@@ -1190,6 +1222,54 @@ impl Machine {
         }
     }
 
+    /// An SUVu, for the silence it asks for or ends.
+    fn hush_on_suvu(&mut self, s: &Suvu) {
+        match self.hush {
+            // Before a CPd: Figure 18 has the silence first and one CPd after.
+            Hush::No if s.silence && self.cpu_before.is_some() && self.cpu.is_none() && self.cpd_at.is_none() => {
+                self.say("silence asked for in the renegotiation (9.8.1.1.3): SUVd'");
+                self.hush = Hush::Asked;
+                self.source.acknowledged = 0;
+                self.source.mp_ack = true;
+                self.source.up_info = Some(Suvd { silence: false, acknowledge: true }.to_bits());
+            }
+            Hush::Asked if s.acknowledge && self.hush_acked_at.is_some() => self.hush_begin("SUVu'"),
+            Hush::Kept if !s.silence && self.source.out == Out::Hush => {
+                self.say("SUVu with the silence over (9.8.1.1.4): Rt, SUVd");
+                self.hush = Hush::Over;
+                self.source.mp_ack = false;
+                self.source.sending_acknowledged = false;
+                self.source.acknowledged = 0;
+                self.source.up_info = Some(Suvd { silence: false, acknowledge: false }.to_bits());
+                self.source.change(Out::Rt);
+            }
+            _ => {}
+        }
+    }
+
+    fn hush_begin(&mut self, heard: &str) {
+        self.say(format!("{heard} heard: Ed, then silence"));
+        self.hush = Hush::Kept;
+        self.source.hush_after_ed = true;
+        self.source.change(Out::Ed);
+    }
+
+    /// Between SUVus: the first SUVd' gone, and E2u in place of an SUVu'.
+    fn hush_step(&mut self) {
+        if self.hush != Hush::Asked {
+            return;
+        }
+        if self.hush_acked_at.is_none() && self.source.out == Out::Mp && self.source.acknowledged >= 1 {
+            self.hush_acked_at = Some(self.now);
+        }
+        if self.hush_acked_at.is_some()
+            && let Some(end) = self.last_end
+            && matches!(self.heard.zeros_from(end), (zeros, true) if zeros >= 24)
+        {
+            self.hush_begin("E2u");
+        }
+    }
+
     fn phase4(&mut self) {
         self.poll_design();
         self.measure_trn2u();
@@ -1210,10 +1290,17 @@ impl Machine {
                         self.suvu_seen = Some((s.silence, s.acknowledge));
                         self.say(format!("SUVu: silence asked {}, acknowledge {}, wait for CPu {}, level {}", s.silence, s.acknowledge, s.wait_for_cpu, s.level_q2_2));
                     }
-                    if s.acknowledge {
+                    self.hush_on_suvu(&s);
+                    // Of a CPd that has gone. A USR Sportster's renegotiations
+                    // open with SUVu' before there is one: taken for its
+                    // acknowledgement, the CPd that modem had not heard was
+                    // never repeated (9.6.1.1.3; 2026-12-24).
+                    if s.acknowledge && self.cpd_at.is_some() {
                         self.acknowledged = true;
                     }
-                    if self.cpd_at.is_none() && self.design.is_some() && !self.source.hold_trn2d {
+                    if matches!(self.hush, Hush::Asked | Hush::Kept) || (self.hush == Hush::Over && self.source.out != Out::Mp) {
+                        // No CPd before the silence is over and SUVd goes.
+                    } else if self.cpd_at.is_none() && self.design.is_some() && !self.source.hold_trn2d {
                         // 9.6.1.1.2: one CPd after SUVu.
                         self.source.up_once = self.cpd_bits();
                         self.cpd_at = Some(self.now);
@@ -1272,6 +1359,7 @@ impl Machine {
             self.last_end = Some(at + len);
             self.parsed += 1;
         }
+        self.hush_step();
         // E2u: a data frame of zeros after the last sequence, past any
         // padding (fewer than 12 symbols of it), with B1u's bits after it.
         if let Some(end) = self.last_end
@@ -1383,7 +1471,13 @@ impl Machine {
                 if next < self.recent_from as i64 {
                     continue;
                 }
-                self.candidates.push(Candidate { rx, start, next: next as usize, out: Vec::new(), warmed: false });
+                let next = next as usize;
+                if !self.warmed.iter().any(|(at, _)| *at == next)
+                    && let Some(warming) = rx.warming()
+                {
+                    self.warmed.push((next, warming));
+                }
+                self.candidates.push(Candidate { rx, start, next, out: Vec::new(), warmed: false });
             }
         }
         }
@@ -1400,24 +1494,18 @@ impl Machine {
         }
     }
 
-    fn feed(recent: &VecDeque<f64>, from: usize, samples: usize, c: &mut Candidate, warmed: &mut Vec<(usize, Receiver)>) {
+    fn feed(recent: &VecDeque<f64>, from: usize, samples: usize, mut budget: usize, c: &mut Candidate, warmed: &[(usize, Warming)]) {
         if !c.warmed {
             // Nothing is read until the correction has been learnt from the
-            // start of what is to be read: a quarter of a second's wait.
-            if c.next >= from {
-                if c.next + Receiver::WARM > samples {
+            // start of what is to be read: a third of a second's wait.
+            if let Some((_, warming)) = warmed.iter().find(|(at, _)| *at == c.next && *at >= from) {
+                if !warming.done() {
                     return;
                 }
-                if !warmed.iter().any(|(at, rx)| *at == c.next && c.rx.warm_from(rx)) {
-                    let first: Vec<f64> = recent.range(c.next - from..c.next - from + Receiver::WARM).copied().collect();
-                    c.rx.warm(&first);
-                    warmed.push((c.next, c.rx.clone()));
-                }
+                c.rx.warmed_by(warming);
             }
             c.warmed = true;
         }
-        // The sample that came and CATCH_UP more of what is behind.
-        let mut budget = CATCH_UP + 1;
         while c.next < samples && budget > 0 {
             budget -= 1;
             let Some(&v) = c.next.checked_sub(from).and_then(|i| recent.get(i)) else {
@@ -1429,12 +1517,27 @@ impl Machine {
         }
     }
 
+    /// The next of the corrections' learning: see [`WARM_STEPS`].
+    fn warm(&mut self) {
+        let Some(params) = self.candidates.first().map(|c| c.rx.params()) else { return };
+        let (recent, from) = (&self.recent, self.recent_from);
+        let mut budget = WARM_STEPS;
+        for (at, warming) in self.warmed.iter_mut().filter(|(at, _)| *at >= from) {
+            budget = warming.step(params, |i| recent.get(*at + i - from).copied(), budget);
+        }
+    }
+
     fn data(&mut self) {
-        for c in self.candidates.iter_mut() {
-            Self::feed(&self.recent, self.recent_from, self.samples, c, &mut self.warmed);
+        self.warm();
+        // Each is read as far as it is judged on and no further: the rest of
+        // what is behind is for the one chosen.
+        let enough = JUDGED * (self.b1u_left / B1U_FRAMES);
+        let each = 1 + CATCH_UP.div_ceil(self.candidates.len().max(1));
+        for c in self.candidates.iter_mut().filter(|c| c.out.len() < enough) {
+            Self::feed(&self.recent, self.recent_from, self.samples, each, c, &self.warmed);
         }
         if let Some(w) = self.winner.as_mut() {
-            Self::feed(&self.recent, self.recent_from, self.samples, w, &mut self.warmed);
+            Self::feed(&self.recent, self.recent_from, self.samples, CATCH_UP + 1, w, &self.warmed);
             let mut out = std::mem::take(&mut w.out);
             let skip = self.b1u_left.min(out.len());
             self.b1u_left -= skip;
@@ -1472,13 +1575,13 @@ impl Machine {
         // Each has read B1u through its decoder's depth once it has 20
         // frames of output: the one that reads ones is in step.
         let k = self.b1u_left / B1U_FRAMES;
-        if self.candidates.is_empty() || self.candidates.iter().any(|c| c.out.len() < 20 * k) {
+        if self.candidates.is_empty() || self.candidates.iter().any(|c| c.out.len() < JUDGED * k) {
             return;
         }
         let score = |c: &Candidate| {
             // Only B1u's own frames: a receiver that waited to learn its
             // correction comes here with data behind them already.
-            let tail = &c.out[k.min(c.out.len())..(20 * k).min(c.out.len())];
+            let tail = &c.out[k.min(c.out.len())..(JUDGED * k).min(c.out.len())];
             tail.iter().filter(|&&b| b).count() as f64 / tail.len().max(1) as f64
         };
         let (best, s) = self
@@ -1526,7 +1629,7 @@ mod tests {
     use crate::v90::digital::Habits;
     use crate::v90::sequences::Jd;
     use crate::v90::ucode;
-    use crate::v92::phase4::{pad, Suvu};
+    use crate::v92::phase4::pad;
     use crate::v92::upstream::training::{ru, su, Sender};
     use crate::v92::upstream::transmitter::Transmitter;
     use crate::v32::{Mode, Scrambler};
@@ -1552,6 +1655,10 @@ mod tests {
         Su,
         Cpt,
         Trn2u,
+        /// Figure 18: SUVu asking for silence, until SUVd' is heard.
+        AskSilence,
+        /// SUVu', E2u and TRN2u have gone: until the digital modem is quiet.
+        Hushed,
         Suvu,
         Ack,
         B1u,
@@ -1588,11 +1695,25 @@ mod tests {
         /// E2u once this end's SUVd' or CPd' is in (9.6.2.1.4's first way), as
         /// a real Conexant does in start-up, rather than waiting for Ed.
         e2u_first: bool,
+        /// Asks for silence in the renegotiation (Figure 18); opens it with
+        /// SUVu' before any CPd; loses the first CPd sent.
+        quirks: Quirks,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Quirks {
+        silence: bool,
+        early_ack: bool,
+        deaf_to_first_cpd: bool,
     }
 
     fn padded(mut bits: Vec<bool>, multiple: usize) -> Vec<bool> {
         pad(&mut bits, multiple);
         bits
+    }
+
+    fn suvu_quiet(ack: bool) -> Vec<bool> {
+        padded(Suvu { wait_for_cpu: false, level_q2_2: -16, silence: true, acknowledge: ack }.to_bits(), 24)
     }
 
     fn suvu(ack: bool) -> Vec<bool> {
@@ -1705,11 +1826,43 @@ mod tests {
                 St::Trn2u => {
                     let v = self.s.trn2u(2400, false);
                     self.values(v);
-                    self.st = St::Suvu;
+                    let again = self.mark > 0;
+                    if again && self.quirks.early_ack {
+                        let bits = [suvu(true), suvu(true)].concat();
+                        let v = self.s.trn2u_bits(&bits, false);
+                        self.values(v);
+                    }
+                    self.st = if again && self.quirks.silence { St::AskSilence } else { St::Suvu };
                     self.since = 0;
                 }
+                St::AskSilence => {
+                    // SUVd' is heard once one has gone whole.
+                    if m.source.out == Out::Mp && m.source.acknowledged >= 1 {
+                        let mut bits = [suvu_quiet(true), suvu_quiet(true)].concat();
+                        bits.extend([false; 24]);
+                        let v = self.s.trn2u_bits(&bits, false);
+                        self.values(v);
+                        let v = self.s.trn2u(2400, false);
+                        self.values(v);
+                        self.st = St::Hushed;
+                    } else {
+                        let v = self.s.trn2u_bits(&suvu_quiet(false), false);
+                        self.values(v);
+                    }
+                }
+                St::Hushed => {
+                    // Its canceller trains on the quiet it asked for.
+                    if m.source.out == Out::Hush {
+                        self.st = St::Suvu;
+                        self.since = 0;
+                        return self.refill(m);
+                    }
+                    let v = self.s.trn2u_bits(&[true; 24], false);
+                    self.values(v);
+                }
                 St::Suvu => {
-                    if m.cpd_at.is_some() && self.since > 400 {
+                    let heard_cpd = if self.mark > 0 && self.quirks.deaf_to_first_cpd { m.cpd_repeating } else { m.cpd_at.is_some() };
+                    if heard_cpd && self.since > 400 {
                         // A CPu whose first copy was lost: SUVu' (CPd is in)
                         // reaches the digital modem first, as it did from a
                         // real Conexant in renegotiations on 2026-11-13.
@@ -1837,6 +1990,11 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn run_modem(law: Law, dil: Descriptor, reneg: Option<bool>, slow_su: u64, slip: bool, late_cpu: bool, e2u_first: bool, ed_aim: Option<f64>) {
+        run_quirks(law, dil, reneg, slow_su, slip, late_cpu, e2u_first, ed_aim, Quirks::default());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_quirks(law: Law, dil: Descriptor, reneg: Option<bool>, slow_su: u64, slip: bool, late_cpu: bool, e2u_first: bool, ed_aim: Option<f64>, quirks: Quirks) -> String {
         let mut m = Machine::new(&settings(law), request());
         m.reneg_ed_aim = ed_aim;
         let mut a = Analogue {
@@ -1859,6 +2017,7 @@ mod tests {
             jd_seen: 0,
             late_cpu,
             e2u_first,
+            quirks,
         };
         let mut ed_before_e2u = Vec::new();
         let mut was_ed = false;
@@ -1983,7 +2142,7 @@ mod tests {
             let after = phase_of(&(mark + 2000..mark + 3000).map(down_bit).collect::<Vec<_>>());
             assert_eq!(before.len(), 1, "{before:?}");
             assert_eq!(after, vec![(before[0] + INTERVALS - 1) % INTERVALS], "before {before:?}");
-            return;
+            return joined;
         }
         if reneg.is_some() {
             // The renegotiation happened, and data came through after it.
@@ -2033,7 +2192,7 @@ mod tests {
             let then = phases(&mapping_of(m.cpu_before.as_ref().expect("CPu before")), &before);
             assert!(!then.is_empty(), "downstream data before the renegotiation does not decode\n{joined}");
             assert_eq!(then, now, "the downstream frame grid moved across the renegotiation");
-            return;
+            return joined;
         }
         // Phase 4 measured TRN2u and the CPd came from that (8.7.6, 9.6.1.1.1).
         assert!(joined.contains("design on TRN2u: noise"), "{joined}");
@@ -2041,6 +2200,36 @@ mod tests {
         // One CPd, and after the design it carries.
         let cpd = joined.find("CPd going out").expect("CPd");
         assert!(joined.find("design on TRN2u: noise").is_some_and(|d| d < cpd), "{joined}");
+        joined
+    }
+
+    /// The lines of `trace` with `wanted` in them, in the order they came.
+    fn in_order(trace: &str, wanted: &[&str]) {
+        let from = trace.find("rate renegotiation begun").expect("a renegotiation");
+        let mut rest = &trace[from..];
+        for w in wanted {
+            let at = rest.find(w).unwrap_or_else(|| panic!("no {w:?} where it belongs\n{trace}"));
+            rest = &rest[at + w.len()..];
+        }
+    }
+
+    /// Figure 18, as a USR Sportster asked for it three times on 2026-12-24
+    /// and, getting a CPd instead, gave up and retrained each time.
+    #[test]
+    fn a_renegotiation_with_silence_asked_for_gets_it() {
+        for early_ack in [false, true] {
+            let quirks = Quirks { silence: true, early_ack, ..Quirks::default() };
+            let trace = run_quirks(Law::Mu, Descriptor::none(), Some(true), 0, false, false, false, None, quirks);
+            in_order(&trace, &["going out: MP", "going out: Ed", "going out: silence, in step", "going out: Rt", "going out: R-bar-t", "going out: MP", "CPd going out", "CPu heard", "going out: Ed", "going out: B1d", "B1u read"]);
+            assert_eq!(trace.matches("Ed, then silence").count(), 1, "{trace}");
+        }
+    }
+
+    #[test]
+    fn an_acknowledgement_from_before_the_cpd_does_not_stop_it_being_repeated() {
+        let quirks = Quirks { early_ack: true, deaf_to_first_cpd: true, ..Quirks::default() };
+        let trace = run_quirks(Law::Mu, Descriptor::none(), Some(true), 0, false, false, false, None, quirks);
+        in_order(&trace, &["CPd going out", "CPd repeated", "CPu heard", "B1u read"]);
     }
 
     /// A CPu as the "CPu bits (N): hex" log line gives it.

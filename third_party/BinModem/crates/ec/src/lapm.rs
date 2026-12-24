@@ -513,7 +513,19 @@ impl Lapm {
     }
 
     /// Queue data for the peer. Split to fit N401 (V.42 9.2.3).
+    ///
+    /// A field still waiting for its frame is filled up first. Data comes in
+    /// twenty milliseconds at a time, and a frame for each such piece left the
+    /// window full of short ones: a USR Sportster allows 15 frames of 128
+    /// octets and got 15 of about 88, a third of the line unused at its
+    /// round trip (2026-12-24).
     pub fn send_data(&mut self, data: &[u8]) {
+        let mut data = data;
+        if let Some(last) = self.pending.back_mut() {
+            let room = self.params.n401.saturating_sub(last.len()).min(data.len());
+            last.extend_from_slice(&data[..room]);
+            data = &data[room..];
+        }
         for chunk in data.chunks(self.params.n401) {
             self.pending.push_back(chunk.to_vec());
         }
@@ -1321,9 +1333,12 @@ mod tests {
         sent
     }
 
-    /// Establish a connection, optionally with selective reject agreed.
+    /// Establish a connection, optionally with selective reject agreed. One
+    /// octet a frame, so that octets sent together are still frames apart.
     fn connected(srej: bool) -> (Lapm, Lapm) {
         let (mut a, mut b) = pair();
+        a.set_send_limits(1, DEFAULT_K);
+        b.set_send_limits(1, DEFAULT_K);
         a.set_selective_reject(srej);
         b.set_selective_reject(srej);
         a.connect();
@@ -1432,6 +1447,34 @@ mod tests {
         // Frames 1, 2 and 3 are still outstanding: 1 because it was lost, and
         // 2 and 3 because an SREJ acknowledges nothing.
         assert_eq!(a.va, 1, "V(A) moved on a frame that was never acknowledged");
+    }
+
+    /// Data that arrives while the window is shut waits in full frames, not in
+    /// one for each piece it came in.
+    #[test]
+    fn pieces_waiting_for_the_window_go_in_full_frames() {
+        let (mut a, mut b) = pair();
+        a.set_send_limits(128, 2);
+        a.connect();
+        settle(&mut a, &mut b);
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
+        for piece in data.chunks(50) {
+            a.send_data(piece);
+        }
+        assert_eq!(a.queued(), 1000);
+        let (mut sizes, mut got) = (Vec::new(), Vec::new());
+        for _ in 0..40 {
+            while let Some((frame, kind)) = a.poll_transmit() {
+                if let Frame::I { info, .. } = &frame {
+                    sizes.push(info.len());
+                }
+                b.receive(frame, kind);
+            }
+            deliver(&mut b, &mut a);
+            got.extend(data_from(&mut b));
+        }
+        assert_eq!(got, data);
+        assert_eq!(sizes, [128, 128, 128, 128, 128, 128, 128, 104]);
     }
 
     #[test]

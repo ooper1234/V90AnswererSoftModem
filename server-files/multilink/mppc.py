@@ -176,7 +176,10 @@ class Decompressor:
     def __init__(self):
         self.hist = bytearray(HISTORY)
         self.pos = 0
-        self.expect = None        # the next coherency count, once one is seen
+        # The next coherency count. Both ends begin with an empty history at
+        # count 0, so a first packet needs no A; None after one is missed,
+        # until a packet with A.
+        self.expect = 0
         self.plain = self.wire = 0
 
     def decompress(self, data):

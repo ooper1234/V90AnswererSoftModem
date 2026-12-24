@@ -632,6 +632,41 @@ fn tx_watermark(line: TxLine, rate: u32) -> usize {
     }
 }
 
+/// Ones in a row that mean the DTE has nothing: a character has nine at most.
+const DTE_IDLE_BITS: usize = 11;
+/// Octets compressed at a time while there are more.
+const DTE_PIECE: usize = 128;
+
+/// Take the DTE's characters for LAPM: enough for the `room` line bits about
+/// to be sent and one frame over, which stays behind to be filled up.
+///
+/// By what is waiting for the line, not by the DTE bits read. Reading `room`
+/// DTE bits for `room` line bits, as this did until 2026-12-24, is ten bits
+/// for an octet that takes eight, and fewer once compressed: flags filled the
+/// rest, so compression never made a download faster. And it read as much
+/// with the window shut, which only made the queue here longer.
+fn feed_dte(ec: &mut ec::Stack, framing: &mut AsyncBits, room: usize, mut next: impl FnMut() -> bool) {
+    let target = room / 8 + ec.send_limits().0;
+    let (mut read, mut ones) = (0, 0);
+    while ec.queued() < target {
+        let mut piece = Vec::with_capacity(DTE_PIECE);
+        // An idle DTE is still read for `room` bits: its lead of ones is
+        // measured out in them.
+        while piece.len() < DTE_PIECE && (read < room || ones < DTE_IDLE_BITS) {
+            let bit = next();
+            read += 1;
+            ones = if bit { ones + 1 } else { 0 };
+            piece.extend(framing.feed(bit));
+        }
+        let idle = piece.len() < DTE_PIECE;
+        ec.send_more(&piece);
+        if idle {
+            ec.flush();
+            break;
+        }
+    }
+}
+
 /// What the engine's own line signal is scaled by at the s16 boundary, both
 /// out and (inversely) in. The engine's f64 waveform peaks around 2.4, which
 /// hard-clipped at full scale and put slips into the far end's receiver; the
@@ -826,8 +861,12 @@ const ECHO_LAG_LO: usize = 640; /* search from 80 ms ... */
 /* The playout-shift check runs on half a second of line, and if that finds
    nothing on a second and then two: under a far end 17 dB louder than the
    echo, half a second cannot tell the right shift from noise. */
+/// T400 (V.42 9.1.1) for an answerer whose caller sends PCM upstream, ms.
+const PCM_UPSTREAM_T400_MS: u32 = 4000;
 const DELAY_WINDOW_MIN: usize = 4096;
 const DELAY_WINDOW_MAX: usize = 4 * DELAY_WINDOW_MIN;
+/// How often, in samples, the newest of them are looked at.
+const DELAY_WINDOW_STEP: usize = 1024;
 const ECHO_LAG_HI: usize = 11200; /* V.90 provider echo: up to 1.4 seconds */
 const V34_ECHO_LAG_HI: usize = 12000; /* V.34 carrier routes: up to 1.5 seconds */
 /* The widest filter solved inside the far end's silence rather than at its end.
@@ -1215,6 +1254,8 @@ struct Echo {
     // Paired line/prediction samples for delay-only recovery. Coefficients
     // are never fitted to the peer's data by this detector.
     delay_window: Vec<(f64, f64)>,
+    /// Samples since the window was last looked at.
+    delay_since: usize,
 }
 
 /// The data-mode tracker's window and its bookkeeping.
@@ -1439,6 +1480,7 @@ impl Echo {
             track_epoch: 0,
             track_writes: Vec::new(),
             delay_window: Vec::new(),
+            delay_since: 0,
             echo_energy: 0.0,
             residual_energy: 0.0,
             gate_samples: 0,
@@ -1754,10 +1796,20 @@ impl Echo {
             return;
         }
         self.delay_window.push((x, predicted));
+        self.delay_since += 1;
+        if self.delay_since < DELAY_WINDOW_STEP || self.delay_window.len() < DELAY_WINDOW_MIN { return; }
+        self.delay_since = 0;
+        let extra = self.delay_window.len().saturating_sub(DELAY_WINDOW_MAX);
+        self.delay_window.drain(..extra);
+        // The newest samples, over the shortest window that settles it. A
+        // window that also holds samples from before the jump cannot: read in
+        // blocks of two seconds, a jump part way through one waited for the
+        // next, and data mode's first seconds were lost to it (2026-12-24).
         let len = self.delay_window.len();
-        if len < DELAY_WINDOW_MIN || !len.is_power_of_two() { return; }
-        let shift = Self::delay_shift(&self.delay_window);
-        if shift == 0 && len < DELAY_WINDOW_MAX { return; }
+        let shift = [1, 2, 4].iter().map(|n| n * DELAY_WINDOW_MIN).filter(|&n| n <= len)
+            .map(|n| Self::delay_shift(&self.delay_window[len - n..]))
+            .find(|&shift| shift != 0).unwrap_or(0);
+        if shift == 0 { return; }
         self.delay_window.clear();
         let next = self.delay as isize + shift;
         if shift != 0 && next > (self.w.len()/2) as isize && next < self.lag_hi as isize {
@@ -3562,6 +3614,15 @@ fn start_error_control(&mut self) {
             ..EcParams::default()
         };
         let mut stack = EcStack::new(role, params).over_a_round_trip(round_trip_ms);
+        // PCM upstream can be misread for its first seconds, and the ODP with
+        // it: an answerer that gave up after the default handed what it
+        // misread to the login screen as typing (2026-12-24, three calls).
+        // 9.1.1 allows a T400 other than the default.
+        if role == EcRole::Answerer
+            && matches!(&self.stage, Stage::V90(m) if m.v90().is_some_and(|d| d.pcm_upstream()))
+        {
+            stack = stack.waiting_at_least(PCM_UPSTREAM_T400_MS);
+        }
         if self.lapm_declared {
             // V.8 agreed LAPM: proceed to XID. Otherwise retain V.42's
             // detection phase so a raw peer can fall back to transparent.
@@ -5150,22 +5211,12 @@ pub extern "C" fn bm_service(a: *mut Answerer) {
             /* C still exposes an async DTE bit stream. Reassemble it into
                octets here; LAPM owns the synchronous line below it. */
             if ec.is_connected() {
-                let mut bytes = Vec::new();
-                while pending < tx_watermark {
-                    let raw = match a.get_bit {
-                        Some(f) => unsafe { f(a.get_ud) },
-                        None => 1,
-                    };
-                    if let Some(byte) = a.async_tx.feed(raw & 1 != 0) {
-                        bytes.push(byte);
-                    }
-                    /* One DTE bit consumed does not mean one line bit queued.
-                       Stop after the watermark's worth of input, then frame. */
-                    pending += 1;
-                }
-                if !bytes.is_empty() {
-                    ec.send(&bytes);
-                }
+                let get = a.get_bit;
+                let ud = a.get_ud;
+                feed_dte(ec, &mut a.async_tx, tx_watermark.saturating_sub(pending), || match get {
+                    Some(f) => unsafe { f(ud) & 1 != 0 },
+                    None => true,
+                });
             }
             if ec.phase() == EcPhase::Transparent {
                 /* V.42 was declined, or asked for and never answered: the
@@ -7144,6 +7195,25 @@ mod ls_tests {
     }
 
     #[test]
+    fn a_jump_part_way_through_the_window_is_followed_within_a_second() {
+        let (prediction, _) = reference_with_spread(24_000, 2.0);
+        for (jump, shift) in [(5000usize, 560usize), (9000, 480), (13_000, 640)] {
+            let mut echo = Echo::new();
+            echo.delay = 4040;
+            echo.identified = true;
+            echo.data = true;
+            echo.lag_hi = V34_ECHO_LAG_HI;
+            let at = (0..prediction.len()).find(|&i| {
+                let line = if i < jump { prediction[i] } else { prediction[i - shift] };
+                echo.track_delay(line, prediction[i]);
+                echo.delay != 4040
+            });
+            assert_eq!(echo.delay, 4040 + shift);
+            assert!(at.is_some_and(|at| at >= jump && at < jump + 8000), "jumped at {jump}, followed at {at:?}");
+        }
+    }
+
+    #[test]
     fn a_playout_jump_is_followed_under_a_far_signal_seventeen_db_louder() {
         // The USR caller, 2026-11-21: the echo 17.4 dB under the far modem's
         // signal, and the path 80 samples later from 150 s on. The echo is
@@ -7908,6 +7978,159 @@ mod recorded_training_checks {
         eprintln!("x2-on-offer phase 2 began at {started:?} s, INFO0a repeats by 12 s: {repeats}");
         assert!(started.is_some(),"the handover never happened");
         assert!(repeats>=1,"INFO0a was never sent again for the lost INFO0c");
+    }
+
+    /// 2026-12-23 calls 107 to 111, replayed (V90_CAPTURE, both directions in
+    /// one file): the caller repeats INFO0a, and INFO0d has to go again. The
+    /// caller on the recording cannot answer it, so it never stops asking.
+    #[test]
+    #[ignore = "replay; requires V90_CAPTURE and the server's V90_/V92_ settings"]
+    fn recorded_repeated_info0a_brings_info0d_again() {
+        let raw=std::fs::read(std::env::var("V90_CAPTURE").unwrap()).unwrap();
+        let mut p=12;
+        let data=loop {let n=u32::from_le_bytes(raw[p+4..p+8].try_into().unwrap()) as usize;
+            if &raw[p..p+4]==b"data" {break &raw[p+8..p+8+n];} p+=8+n+(n&1);};
+        let end=bm_create_v90(1,None,std::ptr::null_mut(),None,std::ptr::null_mut());
+        let mut hears=datapump::v34::dpsk::Receiver::new(datapump::v34::dpsk::Side::Call,8000.0);
+        let mut heard=Vec::new();
+        for (i,f) in data.chunks_exact(4).enumerate() {
+            bm_service(end);
+            let out=bm_step(end,i16::from_le_bytes([f[0],f[1]]) as c_int);
+            if let Some(datapump::v34::info::Info::Info0d(d))=hears.feed(out as f64/32768.0) {
+                heard.push((i as f64/8000.0,d.v34.acknowledge));
+            }
+        }
+        bm_destroy(end);
+        eprintln!("INFO0d sent {} times, acknowledging {}: {:?}",heard.len(),heard.iter().filter(|h|h.1).count(),&heard[..heard.len().min(5)]);
+        assert!(heard.len()>=20,"INFO0d was not repeated");
+    }
+
+    /// Octets a second the far end gets over a line of `down` bit/s and
+    /// `up` back, `one_way` ticks of 20 ms each way, its window 15 frames.
+    fn download_rate(plain: &[u8], down: usize, up: usize, one_way: usize, compress: bool, feed: impl Fn(&mut EcStack, &mut AsyncBits, usize, &mut dyn FnMut() -> bool)) -> f64 {
+        let params = |k| EcParams { k, t401_ms: 1500, ..Default::default() };
+        let make = |role, k| {
+            let mut e = EcStack::new(role, params(k)).declared_lapm().without_detection();
+            e.offer_compression(if compress { Compression::Both } else { Compression::Neither });
+            e.without_v44();
+            e
+        };
+        let (mut us, mut them) = (make(EcRole::Answerer, 63), make(EcRole::Originator, 15));
+        let mut framing = AsyncBits::new(8);
+        let mut wire: std::collections::VecDeque<Vec<bool>> = vec![vec![true; down / 50]; one_way].into();
+        let mut back: std::collections::VecDeque<Vec<bool>> = vec![vec![true; up / 50]; one_way].into();
+        let mut dte: std::collections::VecDeque<bool> = plain.iter().flat_map(|&b| AsyncBits::new(8).encode(b)).collect();
+        let (mut got, mut began) = (Vec::new(), None);
+        for tick in 0..20_000 {
+            if us.is_connected() && them.is_connected() {
+                began.get_or_insert(tick);
+                feed(&mut us, &mut framing, down / 50, &mut || dte.pop_front().unwrap_or(true));
+            }
+            wire.push_back((0..down / 50).map(|_| us.next_bit()).collect());
+            back.push_back((0..up / 50).map(|_| them.next_bit()).collect());
+            wire.pop_front().unwrap().into_iter().for_each(|b| them.feed_bit(b));
+            back.pop_front().unwrap().into_iter().for_each(|b| us.feed_bit(b));
+            us.tick(20);
+            them.tick(20);
+            got.extend(them.take_received());
+            if got.len() >= plain.len() {
+                assert!(got == plain, "what arrived is not what was sent");
+                return got.len() as f64 / ((tick - began.unwrap()) as f64 / 50.0);
+            }
+        }
+        panic!("{} of {} octets in 400 s", got.len(), plain.len());
+    }
+
+    /// As it was until 2026-12-24.
+    fn feed_by_dte_bits(ec: &mut EcStack, framing: &mut AsyncBits, room: usize, next: &mut dyn FnMut() -> bool) {
+        let bytes: Vec<u8> = (0..room).filter_map(|_| framing.feed(next())).collect();
+        if !bytes.is_empty() {
+            ec.send(&bytes);
+        }
+    }
+
+    #[test]
+    fn a_download_fills_the_line_and_compression_makes_it_faster() {
+        let mut x = 0x4290u32;
+        let noise: Vec<u8> = (0..120_000).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();
+        let page: Vec<u8> = (0..4000).flat_map(|i| format!("<tr><td>item {}</td><td class=n>{}</td></tr>\n", i % 97, i * 31 % 1009).into_bytes()).collect();
+        for (down, one_way) in [(44_000, 10), (33_333, 10), (44_000, 4), (28_800, 25)] {
+            let line = down as f64 / 8.0;
+            let window = 15.0 * 128.0 / (one_way as f64 * 0.04 + 0.05);
+            let best = line.min(window);
+            let mut rates = Vec::new();
+            for (what, data, compress) in [("noise", &noise, false), ("page", &page, true)] {
+                let was = download_rate(data, down, 28_000, one_way, compress, feed_by_dte_bits);
+                let is = download_rate(data, down, 28_000, one_way, compress, |e, f, r, n| feed_dte(e, f, r, n));
+                eprintln!("{down} bit/s, round trip {} ms, {what}: {was:.0} -> {is:.0} octets/s", one_way * 40);
+                assert!(is > was, "{what} at {down}: {was:.0} then {is:.0}");
+                rates.push(is);
+            }
+            assert!(rates[0] > 0.8 * best, "{} of {best:.0} octets/s at {down}", rates[0]);
+            assert!(rates[1] > 1.5 * rates[0], "compression: {rates:?}");
+        }
+    }
+
+    /// Bursts of every size, some while the line is still busy with the last:
+    /// each arrives whole, and none has its end held back by the compressor.
+    #[test]
+    fn no_burst_waits_for_the_next_one() {
+        for (what, both, v44) in [("none", Compression::Neither, false), ("V.42bis", Compression::Both, false), ("V.44", Compression::Both, true)] {
+            let make = |role| {
+                let mut e = EcStack::new(role, EcParams { t401_ms: 1500, ..Default::default() }).declared_lapm().without_detection();
+                e.offer_compression(both);
+                if !v44 { e.without_v44(); }
+                e
+            };
+            let (mut us, mut them) = (make(EcRole::Answerer), make(EcRole::Originator));
+            let mut framing = AsyncBits::new(8);
+            let mut dte = std::collections::VecDeque::new();
+            let mut x = 0x4290u32;
+            let mut rnd = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+            let (mut sent, mut got, mut quiet) = (Vec::new(), Vec::new(), 0);
+            let mut bursts = 0;
+            for tick in 0..12_000 {
+                if us.is_connected() && them.is_connected() {
+                    // A burst when the last is home, or at times on top of it.
+                    if quiet > 5 || rnd() % 40 == 0 {
+                        assert!(us.is_connected());
+                        let n = match rnd() % 4 { 0 => 1 + rnd() % 3, 1 => 126 + rnd() % 5, 2 => rnd() % 900, _ => 2000 };
+                        for i in 0..n {
+                            let b = if bursts % 3 == 0 { rnd() as u8 } else { b"Password: login the quick brown "[(i % 32) as usize] };
+                            sent.push(b);
+                            dte.extend(AsyncBits::new(8).encode(b));
+                        }
+                        bursts += 1;
+                        quiet = 0;
+                    }
+                    feed_dte(&mut us, &mut framing, 880, || dte.pop_front().unwrap_or(true));
+                }
+                for _ in 0..880 { them.feed_bit(us.next_bit()); }
+                for _ in 0..560 { us.feed_bit(them.next_bit()); }
+                us.tick(20);
+                them.tick(20);
+                got.extend(them.take_received());
+                if got.len() == sent.len() { quiet += 1 } else if dte.is_empty() && us.queued() == 0 {
+                    quiet -= 1;
+                    assert!(quiet > -50, "{what}: {} of {} octets a second after the last burst, tick {tick}", got.len(), sent.len());
+                }
+                assert!(sent.starts_with(&got), "{what}: not what was sent");
+            }
+            eprintln!("{what}: {bursts} bursts, {} octets", got.len());
+            assert!(bursts > 300, "{what}: {bursts}");
+        }
+    }
+
+    #[test]
+    fn a_shut_window_holds_the_dte_back() {
+        let mut ec = EcStack::new(EcRole::Answerer, EcParams::default());
+        let mut framing = AsyncBits::new(8);
+        let mut read = 0;
+        for _ in 0..500 {
+            // Nothing leaves for the line, as with the window shut.
+            feed_dte(&mut ec, &mut framing, 880, || { read += 1; read % 10 != 1 });
+        }
+        assert!(ec.queued() < 880 / 8 + 128 + DTE_PIECE, "{} octets piled up", ec.queued());
     }
 
     /// Bench: each V90_CAPTURES file run the way sm_daemon runs a call, one

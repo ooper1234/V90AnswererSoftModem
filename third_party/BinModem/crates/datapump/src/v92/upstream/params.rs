@@ -31,6 +31,27 @@ impl Constellation {
         }
     }
 
+    /// The lowest eta whose point is at or above `r` (N/2 when none is).
+    /// The points climb with eta, so this is a search and not a scan.
+    pub fn at_or_above(&self, r: f64) -> i32 {
+        let (mut lo, mut hi) = (-self.n() / 2, self.n() / 2);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_euclid(2);
+            if f64::from(self.a(mid)) < r { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    }
+
+    /// The point nearest `r`; the lower eta of two as near.
+    pub fn nearest(&self, r: f64) -> i32 {
+        let (first, last) = (-self.n() / 2, self.n() / 2 - 1);
+        let above = self.at_or_above(r);
+        (above - 2..=above)
+            .filter(|eta| (first..=last).contains(eta))
+            .min_by(|&a, &b| (r - f64::from(self.a(a))).abs().total_cmp(&(r - f64::from(self.a(b))).abs()))
+            .unwrap_or(0)
+    }
+
     /// The largest magnitude.
     pub fn max(&self) -> i32 {
         self.positive.iter().copied().max().unwrap_or(0)

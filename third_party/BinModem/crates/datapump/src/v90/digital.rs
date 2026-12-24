@@ -279,6 +279,12 @@ pub(super) enum Out {
     RiBar,
     Rd,
     RdBar,
+    /// V.92 9.8.1.1.3: the silence of a rate renegotiation, in Ucode 0 with
+    /// the data frames still counted, until `pending`.
+    Hush,
+    /// Rt and R-bar-t, which end it (9.8.1.1.4).
+    Rt,
+    RtBar,
     Trn2d,
     Mp,
     Ed,
@@ -302,6 +308,9 @@ impl Out {
             Out::RiBar => "R-bar-i",
             Out::Rd => "Rd",
             Out::RdBar => "R-bar-d",
+            Out::Hush => "silence, in step",
+            Out::Rt => "Rt",
+            Out::RtBar => "R-bar-t",
             Out::Trn2d => "TRN2d",
             Out::Mp => "MP",
             Out::Ed => "Ed",
@@ -366,6 +375,10 @@ pub(super) struct Source {
     /// An Ed sent ahead of the far end's CP goes on, zeros, until the CP
     /// gives B1d its mapping.
     pub(super) hold_ed: bool,
+    /// Ed goes on to [`Out::Hush`] and not to B1d.
+    pub(super) hush_after_ed: bool,
+    /// Rt's codeword in each interval: the training constellation's highest.
+    pub(super) rt_codes: [u8; INTERVALS],
 }
 
 impl Source {
@@ -403,6 +416,8 @@ impl Source {
             hold_trn2d: false,
             trn2d_min: TRN2D_FRAMES,
             hold_ed: false,
+            hush_after_ed: false,
+            rt_codes: [0; INTERVALS],
         }
     }
 
@@ -546,9 +561,27 @@ impl Source {
                     self.sign ^= self.scrambler.scramble(true);
                     return self.level(self.uinfo, self.sign);
                 }
-                Out::Ri | Out::RiBar | Out::Rd | Out::RdBar => {
-                    let bar = matches!(self.out, Out::RiBar | Out::RdBar);
+                Out::Hush => {
+                    if self.at_frame_boundary()
+                        && let Some(next) = self.pending.take()
+                    {
+                        self.start(next);
+                        continue;
+                    }
+                    return self.level(0, true);
+                }
+                Out::Ri | Out::RiBar | Out::Rd | Out::RdBar | Out::Rt | Out::RtBar => {
+                    let bar = matches!(self.out, Out::RiBar | Out::RdBar | Out::RtBar);
                     if self.at_frame_boundary() {
+                        // Straight to SUVd after R-bar-t: no TRN2d (9.8.1.1.4).
+                        if self.out == Out::RtBar && self.count == R_BAR_FRAMES * INTERVALS {
+                            self.start(Out::Mp);
+                            continue;
+                        }
+                        if self.out == Out::Rt && self.count >= RD_SYMBOLS {
+                            self.start(Out::RtBar);
+                            continue;
+                        }
                         if bar && self.count == R_BAR_FRAMES * INTERVALS {
                             self.start(Out::Trn2d);
                             continue;
@@ -570,7 +603,11 @@ impl Source {
                     // from the data mode constellation of each data frame
                     // interval" (8.6.4).
                     let interval = (self.symbol % INTERVALS as u64) as usize;
-                    let ucode = if matches!(self.out, Out::Ri | Out::RiBar) { self.uinfo } else { self.r_codes[interval] };
+                    let ucode = match self.out {
+                        Out::Ri | Out::RiBar => self.uinfo,
+                        Out::Rt | Out::RtBar => self.rt_codes[interval],
+                        _ => self.r_codes[interval],
+                    };
                     self.count += 1;
                     return self.level(ucode, (interval < 3) ^ bar);
                 }
@@ -632,6 +669,10 @@ impl Source {
                     }
                 }
                 next
+            }
+            Out::Ed if self.count >= ED_FRAMES && self.hush_after_ed => {
+                self.hush_after_ed = false;
+                Some(Out::Hush)
             }
             Out::Ed if self.count >= ED_FRAMES && !self.hold_ed && self.data_mode.is_some() => Some(Out::B1d),
             Out::B1d if self.count == B1D_FRAMES => Some(Out::Data),

@@ -48,33 +48,116 @@ const LEARN: f64 = 0.05;
 #[derive(Debug, Clone)]
 struct Corrector {
     taps: Vec<f64>,
-    /// The latest samples, newest first; the one being read is at [`AHEAD`].
-    line: VecDeque<f64>,
+    /// The latest samples, newest first, from `head`; the one being read is
+    /// at [`AHEAD`]. In one piece, so that the sums over it are quick: twenty
+    /// of these learn and read at once when data mode starts.
+    line: Vec<f64>,
+    head: usize,
+}
+
+/// Room in [`Corrector::line`] before what it holds is moved back up.
+const ROOM: usize = 8 * (AHEAD + BEHIND + 1);
+
+/// Sum of products, eight at a time.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut sums = [0.0f64; 8];
+    let (a8, b8) = (a.chunks_exact(8), b.chunks_exact(8));
+    let rest: f64 = a8.remainder().iter().zip(b8.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in a8.zip(b8) {
+        for k in 0..8 {
+            sums[k] += x[k] * y[k];
+        }
+    }
+    sums.iter().sum::<f64>() + rest
 }
 
 impl Corrector {
     fn new() -> Self {
-        Self { taps: vec![0.0; AHEAD + BEHIND + 1], line: std::iter::repeat_n(0.0, BEHIND).collect() }
+        let mut new = Self { taps: vec![0.0; AHEAD + BEHIND + 1], line: vec![0.0; ROOM], head: 0 };
+        new.rewind();
+        new
+    }
+
+    /// Before the first sample: silence behind it.
+    fn rewind(&mut self) {
+        self.head = ROOM - BEHIND;
+        self.line[self.head..].fill(0.0);
+    }
+
+    fn held(&self) -> &[f64] {
+        let end = self.line.len().min(self.head + self.taps.len());
+        &self.line[self.head..end]
     }
 
     /// One sample in; the sample [`AHEAD`] before it, corrected, once there
     /// is one.
     fn push(&mut self, r: f64) -> Option<f64> {
-        self.line.push_front(r);
-        self.line.truncate(self.taps.len());
-        (self.line.len() == self.taps.len())
-            .then(|| self.line[AHEAD] - self.taps.iter().zip(&self.line).map(|(t, v)| t * v).sum::<f64>())
+        if self.head == 0 {
+            let keep = self.taps.len();
+            self.line.copy_within(..keep, ROOM - keep);
+            self.head = ROOM - keep;
+        }
+        self.head -= 1;
+        self.line[self.head] = r;
+        let line = self.held();
+        (line.len() == self.taps.len()).then(|| line[AHEAD] - dot(&self.taps, line))
     }
 
     /// How far the last corrected sample fell from its point.
     fn learn(&mut self, miss: f64) {
-        let power: f64 = self.line.iter().map(|v| v * v).sum();
+        let end = self.line.len().min(self.head + self.taps.len());
+        let line = &self.line[self.head..end];
+        let power = dot(line, line);
         if power > 0.0 {
             let step = LEARN * miss / power;
-            for (t, v) in self.taps.iter_mut().zip(&self.line) {
+            for (t, v) in self.taps.iter_mut().zip(line) {
                 *t += step * v;
             }
         }
+    }
+}
+
+/// Times [`Receiver::warm`] goes over the samples.
+const PASSES: usize = 4;
+
+/// [`Receiver::warm`] a little at a time, beginning before all its samples
+/// are in: done in one go when the last arrived, for every read position at
+/// once, it held the line up 60-80 ms on the server (2026-12-24), and
+/// everything this end sent from there on was that much later than the echo
+/// canceller believed.
+#[derive(Debug, Clone)]
+pub struct Warming {
+    corrector: Corrector,
+    pass: usize,
+    /// The next sample of this pass, and symbols read in it.
+    at: usize,
+    n: usize,
+}
+
+impl Warming {
+    pub fn done(&self) -> bool {
+        self.pass >= PASSES
+    }
+
+    /// Up to `budget` samples' work on `params`' points, `sample` giving the
+    /// stream's sample at an index once it is in. What is left of the budget.
+    pub fn step(&mut self, params: &UpParams, sample: impl Fn(usize) -> Option<f64>, mut budget: usize) -> usize {
+        while budget > 0 && !self.done() {
+            let Some(r) = sample(self.at) else { break };
+            budget -= 1;
+            self.at += 1;
+            if let Some(r) = self.corrector.push(r) {
+                let c = params.constellation(self.n % 12);
+                self.n += 1;
+                self.corrector.learn(r - f64::from(c.a(c.nearest(r))));
+            }
+            if self.at == Receiver::WARM {
+                self.pass += 1;
+                (self.at, self.n) = (0, 0);
+                self.corrector.rewind();
+            }
+        }
+        budget
     }
 }
 
@@ -162,25 +245,34 @@ impl Receiver {
     /// times larger). Nothing without [`Receiver::corrected`], or once
     /// samples have been pushed.
     pub fn warm(&mut self, samples: &[f64]) {
-        let Some(mut corrector) = self.corrector.take() else { return };
-        if self.n == 0 {
-            for _ in 0..4 {
-                corrector.line = std::iter::repeat_n(0.0, BEHIND).collect();
-                let mut n = 0usize;
-                for &r in samples {
-                    let Some(r) = corrector.push(r) else { continue };
-                    let c = self.params.constellation(n % 12);
-                    n += 1;
-                    let near = (-c.n() / 2..c.n() / 2)
-                        .map(|eta| f64::from(c.a(eta)))
-                        .min_by(|a, b| (r - a).abs().total_cmp(&(r - b).abs()))
-                        .unwrap_or(0.0);
-                    corrector.learn(r - near);
-                }
-            }
-            corrector.line = std::iter::repeat_n(0.0, BEHIND).collect();
+        let Some(mut warming) = self.warming() else { return };
+        warming.step(&self.params, |i| samples.get(i).copied(), usize::MAX);
+        self.warmed_by(&warming);
+    }
+
+    /// [`Receiver::warm`] to be done in steps; none without a corrector or
+    /// once samples have been pushed.
+    pub fn warming(&self) -> Option<Warming> {
+        self.unread().then(|| Warming { corrector: Corrector::new(), pass: 0, at: 0, n: 0 })
+    }
+
+    /// Take what a [`Warming`] learnt from this receiver's own first samples.
+    /// It reads the parameters and the samples and nothing else (not the
+    /// pair offset), so receivers alike in those can share one.
+    pub fn warmed_by(&mut self, warming: &Warming) {
+        if self.unread() {
+            self.corrector = Some(warming.corrector.clone());
         }
-        self.corrector = Some(corrector);
+    }
+
+    pub fn params(&self) -> &UpParams {
+        &self.params
+    }
+
+    /// No symbol out and nothing pushed into the corrector, whose line is
+    /// left at [`BEHIND`] zeros by new() and by warming.
+    fn unread(&self) -> bool {
+        self.n == 0 && self.corrector.as_ref().is_some_and(|c| c.held().len() == BEHIND && c.held().iter().all(|&v| v == 0.0))
     }
 
     /// Take the correction `other` learnt in [`Receiver::warm`], for a
@@ -189,10 +281,7 @@ impl Receiver {
     /// it comes out the same and need be done once. Both must be unread and
     /// have the same parameters; false, and nothing taken, otherwise.
     pub fn warm_from(&mut self, other: &Receiver) -> bool {
-        // Unread: no symbol out and nothing pushed into the corrector, whose
-        // line is left at BEHIND zeros by new() and by warm().
-        let unread = |r: &Receiver| r.n == 0 && r.corrector.as_ref().is_some_and(|c| c.line.len() == BEHIND && c.line.iter().all(|&v| v == 0.0));
-        if !unread(self) || !unread(other) || self.params != other.params {
+        if !self.unread() || !other.unread() || self.params != other.params {
             return false;
         }
         match &other.corrector {
@@ -223,7 +312,9 @@ impl Receiver {
         self.n += 1;
         let c = self.params.constellation(interval);
         let mut best = [(f64::INFINITY, 0); 4];
-        for eta in -c.n() / 2..c.n() / 2 {
+        // The nearest of each residue is among the few points either side.
+        let above = c.at_or_above(r);
+        for eta in (above - 5).max(-c.n() / 2)..(above + 5).min(c.n() / 2) {
             let e = r - f64::from(c.a(eta));
             let slot = &mut best[eta.rem_euclid(4) as usize];
             if e * e < slot.0 {
@@ -533,6 +624,49 @@ mod tests {
         let (warm, bits) = read(rx);
         assert!(warm < cold / 2.0, "{warm} against {cold} cold");
         assert_eq!(bits, data.concat());
+    }
+
+    #[test]
+    fn warmed_a_little_at_a_time_it_reads_as_if_warmed_at_once() {
+        let (_, sent) = send(400);
+        let line = smeared(&sent.iter().flat_map(|s| s.samples).collect::<Vec<f64>>());
+        let fresh = || Receiver::new(params(), Law::Mu, Decoding::Viterbi).unwrap().corrected();
+        let mut once = fresh();
+        once.warm(&line[..Receiver::WARM]);
+        let mut bit_by_bit = fresh();
+        let mut warming = bit_by_bit.warming().unwrap();
+        // Each sample as it comes, and a little work with it.
+        let mut now = 0;
+        while !warming.done() {
+            now += 1;
+            warming.step(&params(), |i| (i < now).then(|| line[i]), 9);
+        }
+        assert!(now > Receiver::WARM && now < 2 * Receiver::WARM, "{now}");
+        bit_by_bit.warmed_by(&warming);
+        let read = |mut rx: Receiver| (line.iter().flat_map(|&r| rx.push_linear(r)).collect::<Vec<bool>>(), rx.take_miss());
+        assert_eq!(read(once), read(bit_by_bit));
+    }
+
+    #[test]
+    fn the_searched_for_points_are_the_ones_a_scan_finds() {
+        for c in (0..12).map(|i| params().constellation(i).clone()).chain([Constellation::from_positive(&[0, 40, 44, 900])]) {
+            let top = c.max() + 50;
+            for r in (-2 * top..=2 * top).map(|v| f64::from(v) / 2.0) {
+                let scan = (-c.n() / 2..c.n() / 2)
+                    .min_by(|&a, &b| (r - f64::from(c.a(a))).abs().total_cmp(&(r - f64::from(c.a(b))).abs()))
+                    .unwrap();
+                assert_eq!(c.nearest(r), scan, "{r}");
+                for residue in 0..4 {
+                    let of = |etas: std::ops::Range<i32>| {
+                        etas.filter(|e| e.rem_euclid(4) == residue)
+                            .min_by(|&a, &b| (r - f64::from(c.a(a))).abs().total_cmp(&(r - f64::from(c.a(b))).abs()))
+                    };
+                    let above = c.at_or_above(r);
+                    let near = (above - 5).max(-c.n() / 2)..(above + 5).min(c.n() / 2);
+                    assert_eq!(of(near), of(-c.n() / 2..c.n() / 2), "{r}");
+                }
+            }
+        }
     }
 
     #[test]

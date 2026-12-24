@@ -1097,9 +1097,18 @@ impl Modem {
                 if self.far_info0_count > 1 && matches!(self.stage, Stage::CallInfo0 | Stage::AnswerInfo0 | Stage::QuickTone) {
                     // 11.2.2.1.1 and 11.2.2.2.1: the far end is repeating its
                     // INFO0, so it did not get ours. Once more, now saying
-                    // that its own arrived.
+                    // that its own arrived. "Repeatedly" (9.2.1.2.1/V.90) is
+                    // back to back, so one waits behind the one going out and
+                    // no more: INFO0d is longer than INFO0a, and one for each
+                    // heard would still be going long after bit 28 said that
+                    // it had arrived. Once it says so, "complete sending the
+                    // current INFO0d sequence, and then transmit Tone B".
                     let bits = self.info0_bits();
-                    self.tx.send(&bits);
+                    if far.acknowledge {
+                        self.tx.finish_current(bits.len());
+                    } else if self.tx.pending() < bits.len() {
+                        self.tx.send(&bits);
+                    }
                     if self.stage==Stage::QuickTone { self.enter(Stage::CallInfo0); }
                 } else if self.far_info0_count > 1
                     && !far.acknowledge
@@ -1337,6 +1346,16 @@ impl Modem {
                         self.rx.set_short_qam(true);
                         self.enter(Stage::QuickTone);
                     } else {self.enter(Stage::CallFirstReversal);}
+                } else if self.far.is_none() && self.tx.pending() == 0
+                    && self.presence.stood(self.ms(INFO0_TONE_B))
+                {
+                    // 9.2.1.2.1/V.90 (11.2.2.1.1 is V.34's): "If ... the
+                    // digital modem detects Tone A before receiving INFO0a
+                    // ... the digital modem shall repeatedly send INFO0d".
+                    // Bit 28 is still 0, and the far end answers with INFO0a.
+                    self.recoveries += 1;
+                    let bits = self.info0_bits();
+                    self.tx.send(&bits);
                 }
             }
             Stage::QuickTone => {
@@ -2520,6 +2539,64 @@ mod tests {
         }
         assert!(m.far_capabilities().is_some(), "the repeated INFO0c went unheard");
         assert_ne!(m.stage, Stage::AnswerInfo0, "still waiting for INFO0c");
+    }
+
+    /// 9.2.1.2.1/V.90: INFO0a lost, tone A heard. INFO0d goes again, bit 28
+    /// still 0, until INFO0a comes; then tone B.
+    #[test]
+    fn tone_a_without_info0a_brings_info0d_again() {
+        let mut m = Modem::v90(Pcm::Digital(server()), FS);
+        let mut far = dpsk::Transmitter::new(Side::Answer, FS);
+        let mut hears = dpsk::Receiver::new(Side::Call, FS);
+        far.send(&[]);
+        let mut acks = Vec::new();
+        for n in 0..(3.0 * FS) as usize {
+            if n == (2.0 * FS) as usize {
+                far.send(&Info0 { acknowledge: true, ..Info0::default() }.to_bits());
+            }
+            if let Some(Info::Info0d(d)) = hears.feed(m.step(0.3 * far.next_sample())) { acks.push(d.v34.acknowledge); }
+        }
+        assert!(acks.len() >= 8, "INFO0d sent {} times", acks.len());
+        assert!(acks.iter().all(|a| !a), "acknowledged an INFO0a that had not come");
+        assert_eq!(m.stage, Stage::CallFirstReversal);
+        assert_eq!(m.tx.pending(), 0);
+    }
+
+    /// 9.2.1.2.1/V.90 (2026-12-23 calls 107 to 111): the digital modem's one
+    /// INFO0d went out while the caller was still ending V.8. The caller
+    /// repeats INFO0a, 48 bits apart with its carrier's phase started afresh
+    /// each time, and has to hear INFO0d again until it says that it has.
+    #[test]
+    fn repeats_with_a_restarted_phase_bring_info0d_again_until_acknowledged() {
+        let mut m = Modem::v90(Pcm::Digital(server()), FS);
+        let mut far = dpsk::Transmitter::new(Side::Answer, FS);
+        let mut hears = dpsk::Receiver::new(Side::Call, FS);
+        let (mut heard, mut after, mut acked, mut tone_b) = (0, 0, None, None);
+        for n in 0..(4.0 * FS) as usize {
+            if n > (0.7 * FS) as usize && far.pending() == 0 && acked.is_none_or(|t| n < t + (0.05 * FS) as usize) {
+                let mut again = Info0 { acknowledge: n > (2.0 * FS) as usize, ..Info0::default() };
+                again.clock = 1;
+                if again.acknowledge { acked.get_or_insert(n); }
+                let mut bits = again.to_bits();
+                bits.truncate(48);
+                bits[0] = false;
+                far.send(&bits);
+            }
+            let line = if n > (0.7 * FS) as usize { 0.3 * far.next_sample() } else { 0.0 };
+            if let Some(Info::Info0d(_)) = hears.feed(m.step(line)) {
+                if n > (0.8 * FS) as usize { heard += 1; }
+                if n > (2.4 * FS) as usize { after += 1; }
+            }
+            if acked.is_some() && m.tx.pending() == 0 { tone_b.get_or_insert(n); }
+        }
+        assert!(heard >= 8, "INFO0d came again only {heard} times");
+        assert_eq!(after, 0, "INFO0d still going after it was acknowledged");
+        // The acknowledgement is in after its 45 bits, and what is left then
+        // is one INFO0d at most: 62 bits, and the filters.
+        let took = tone_b.unwrap() - acked.unwrap();
+        assert!(took < (0.215 * FS) as usize, "tone B {} s after the acknowledgement", took as f64 / FS);
+        assert_eq!(m.stage, Stage::CallFirstReversal, "not on tone B, waiting for tone A's reversal");
+        assert_eq!(m.tx.pending(), 0);
     }
 
     #[test]

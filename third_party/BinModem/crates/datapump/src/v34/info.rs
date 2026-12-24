@@ -153,10 +153,24 @@ fn frame(info: &[bool]) -> Vec<bool> {
 /// findable in a stream of anything; the ones after are not, since nothing
 /// depends on them and a receiver has already read all it needs by then.
 pub fn unframe(bits: &[bool], length: usize) -> Option<&[bool]> {
+    if bits.first() != Some(&true) {
+        return None;
+    }
+    unframe_repeat(bits, length)
+}
+
+/// [`unframe`] for a sequence that may be a repeat: the first fill bit may be
+/// anything. Fill is a differential one, so that bit is the turn from the
+/// sequence before, and a modem that starts its carrier's phase afresh for
+/// each repeat sends a 0 there (2026-12-23, calls 107 to 111: INFO0a every 48
+/// bits, "111 0111 01110010..." between them, 110 good CRCs a call and none
+/// but the first one read). The other three, the sync and the CRC still have
+/// to be right.
+fn unframe_repeat(bits: &[bool], length: usize) -> Option<&[bool]> {
     if bits.len() + FILL.len() < length || length < INFORMATION + 16 + FILL.len() {
         return None;
     }
-    if bits[..FILL.len()] != FILL || bits[FILL.len()..INFORMATION] != SYNC {
+    if bits[1..FILL.len()] != FILL[1..] || bits[FILL.len()..INFORMATION] != SYNC {
         return None;
     }
     let info = &bits[INFORMATION..length - 16 - FILL.len()];
@@ -222,7 +236,7 @@ impl Info0 {
     }
 
     pub fn from_bits(bits: &[bool]) -> Option<Self> {
-        let info = unframe(bits, INFO0_BITS)?;
+        let info = unframe_repeat(bits, INFO0_BITS)?;
         Some(Self {
             rate_2743: info[0],
             rate_2800: info[1],

@@ -65,6 +65,25 @@ def test_a_lost_packet_is_noticed_and_a_flushed_one_recovers():
     assert d.decompress(c.compress(b'after the reset')) == b'after the reset'
 
 
+def test_the_first_packet_needs_no_flush_flag():
+    # Windows opens with B and C, count 0 (2026-12-23): refused until then,
+    # which cost the packet and a reset round trip.
+    c = mppc.Compressor()
+    c.flush_next = False
+    w = c.compress(b'first packet first packet first packet')
+    assert w[0] & 0x80 == 0 and w[0] & 0x20
+    w = bytes([w[0] | 0x40]) + w[1:]
+    assert mppc.Decompressor().decompress(w) == b'first packet first packet first packet'
+    # One that did miss the start still asks for a flush.
+    late = c.compress(b'second packet first packet second packet')
+    try:
+        mppc.Decompressor().decompress(late)
+    except mppc.Error:
+        pass
+    else:
+        assert False, 'read a packet from the middle of a stream'
+
+
 def test_a_known_stream_decodes():
     # Built by hand from RFC 2118's tables: "ab" literal, then a copy of
     # offset 2 length 4 ("abab"), then 0xff literal; A|B|C, count 0.
