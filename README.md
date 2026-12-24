@@ -1,5 +1,9 @@
 # V90AnswererSoftModem
 
+**The modem engine is a heavily modified
+[BinModem](https://github.com/CasualArclamp/BinModem) 1.3.0; fax uses
+BinModem 5.10.0 with a patch. See [License and credits](#license-and-credits).**
+
 **Run your own 56k dial-up ISP on a Linux box, with no modem hardware.**
 
 Plug an old modem into a VoIP adapter (ATA), or point a SIP trunk at it, and
@@ -49,8 +53,7 @@ modem on its phone port, or a SIP trunk that does not re-encode calls. See
 **Status:** experimental, but it works on live calls. V.90, V.92, V.34,
 V.32bis and V.22bis are tested with real modems; long-call reliability
 depends heavily on the phone line. Every mode and its test status is in the
-table below. The modem and fax engines come from the vendored
-[BinModem](https://github.com/CasualArclamp/BinModem).
+table below.
 
 ## Modulations
 
