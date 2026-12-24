@@ -11,6 +11,8 @@ COPY --from=build /src/build/sm_daemon ./sm_daemon
 COPY --from=build /src/scripts/ppp-slirp.py ./ppp-slirp.py
 COPY scripts/answer-call.py ./answer-call.py
 COPY --from=build /src/scripts/slirp-select-fix.so ./slirp-select-fix.so
+# The modem runs these as programs, whatever a download did to their modes.
+RUN chmod 755 ./ppp-slirp.py ./answer-call.py
 COPY LICENSE ./LICENSE
 COPY third_party/BinModem/LICENSE ./BinModem-LICENSE
 ENTRYPOINT ["/opt/v90/sm_daemon"]

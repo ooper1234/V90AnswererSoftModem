@@ -68,6 +68,9 @@ def run_bbs(call, service):
     command = [sys.executable, "-u", str(program)] if program.suffix == ".py" else [str(program)]
     env = {k: v for k, v in os.environ.items() if k not in ("PPP_USER", "PPP_PASSWORD")}
     env.update(HOME=str(program.parent), V90_SERVICE=service)
+    # The modem ignores the end of its children, and this program inherits that;
+    # with it, the BBS's exit code would be lost.
+    as_it_was = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     who = {}
     owner = program.parent.stat()
     if os.getuid() == 0 and owner.st_uid != 0:
@@ -89,6 +92,7 @@ def run_bbs(call, service):
 
     signal.signal(signal.SIGTERM, hung_up)      # the modem says the call is over
     code = bbs.wait()
+    signal.signal(signal.SIGCHLD, as_it_was)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     log(f"the BBS ended with code {code}")
     return code

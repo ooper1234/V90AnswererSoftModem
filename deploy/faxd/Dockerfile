@@ -26,4 +26,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends libtiff-tools &
 COPY --from=build /src/target/release/faxd /opt/faxd/faxd
 COPY --from=build /src/LICENSE /opt/faxd/BinModem-LICENSE
 COPY deploy/faxd/run.sh /opt/faxd/run.sh
-ENTRYPOINT ["/opt/faxd/run.sh"]
+ENTRYPOINT ["sh", "/opt/faxd/run.sh"]

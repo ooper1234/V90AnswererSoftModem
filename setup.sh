@@ -569,7 +569,9 @@ questions() {
     if can_autoupdate; then
         echo; section "Automatic updates"
         info "Once a night this machine can look for a newer version of the server and"
-        info "install it. It waits while a call is on, keeps your settings and your BBS,"
+        local kept="your settings"
+        if [ "$MODEM" = y ] && [ "$BBS" = y ]; then kept="your settings and BBS"; fi
+        info "install it. It waits while a call is on, keeps $kept,"
         info "and goes back to the version before if the new one does not start."
         info "The code comes from $(update_source)."
         ask_yes AUTO_UPDATE "Update automatically?" "${AUTO_UPDATE:-n}"
@@ -1015,10 +1017,25 @@ can_autoupdate() {
 
 update_source() { git -C "$ROOT" remote get-url origin 2>/dev/null | sed -E 's#//[^/@]*@#//#'; }
 
+# In the group by now, even if this login is from before that.
+in_docker_group() { id -nG "$(id -un)" | tr ' ' '\n' | grep -qx docker && command -v sg >/dev/null 2>&1; }
+
 # Turn the nightly update on or off, as AUTO_UPDATE says. It runs as the
 # person who set the server up, not as root.
 apply_autoupdate() {
     can_autoupdate || return 0
+    if [ "${AUTO_UPDATE:-n}" = y ] && ! docker info >/dev/null 2>&1 && ! in_docker_group; then
+        echo
+        info "Updating at night cannot stop to ask for a password, so your user ($(id -un))"
+        info "has to be allowed to use Docker without one. Docker can change anything on"
+        info "this machine, so that is as good as being an administrator."
+        local yn; ask_yes yn "Allow it (sudo usermod -aG docker $(id -un))?" y
+        if [ "$yn" != y ] || ! sudo usermod -aG docker "$(id -un)"; then
+            warn "Then updates are not automatic. Update by hand with: $CMD update"
+            AUTO_UPDATE=n
+            sed -i 's/^AUTO_UPDATE=.*/AUTO_UPDATE=n/' "$SETTINGS"
+        fi
+    fi
     local on=${AUTO_UPDATE:-n} units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     if [ -d /run/systemd/system ] && systemctl --user show-environment >/dev/null 2>&1; then
         if [ "$on" = y ]; then
@@ -1076,6 +1093,10 @@ cmd_update() {
     local auto=n old new i
     [ "${1-}" = --auto ] && auto=y
     need_setup
+    if [ "$auto" = y ] && [ -z "${V90_IN_GROUP:-}" ] && ! docker info >/dev/null 2>&1 && in_docker_group; then
+        export V90_IN_GROUP=1 V90_ROOT=$ROOT
+        exec sg docker -c 'bash "$V90_ROOT/setup.sh" update --auto'
+    fi
     [ -d "$ROOT/.git" ] && command -v git >/dev/null 2>&1 \
         || die "This copy was not made with git, so run install.sh again to update it."
     exec 9>"$GEN/update.lock"

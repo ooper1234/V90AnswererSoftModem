@@ -29,7 +29,8 @@ class Call:
         self.log = open(folder / "log", "w+")
         self.process = subprocess.Popen(
             [folder / "answer-call.py", "pty", "noauth"], stdout=self.log, stderr=self.log, close_fds=False,
-            preexec_fn=lambda: os.dup2(fd, 45, inheritable=True),
+            preexec_fn=lambda: (os.dup2(fd, 45, inheritable=True),
+                                signal.signal(signal.SIGCHLD, signal.SIG_IGN)),     # as the modem does
             env={**os.environ, "V90_SERVICE": service, "BBS_PROGRAM": str(program), "PPP_PASSWORD": "secret"})
         other.close()
 
