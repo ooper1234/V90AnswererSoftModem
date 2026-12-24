@@ -227,6 +227,18 @@ It also asks what answers the calls:
 | **b) Fax only** | The fax answerer, straight from Asterisk | Asterisk, fax answerer |
 | **c) Modem only** | The modem | Asterisk, pacer, modem answerer |
 
+And what modem callers get:
+
+| Choice | A caller gets |
+|---|---|
+| **a) PPP only** (default) | The internet |
+| **b) BBS + PPP** | Your BBS in a terminal program, and the internet with a dial-up connection |
+| **c) BBS only** | Your BBS, and no internet |
+
+> **A BBS is not included.** If you choose one, you have to write it yourself or
+> have an AI write it for you. Setup puts in a small example to start from;
+> [Make your own BBS](docs/make-a-bbs.md) shows how, with a text to give to an AI.
+
 With a fax, it asks for the station name the fax sends (`SoftFax` by
 default). Then it writes the configuration, builds and starts those
 containers, checks them, and prints the settings to type into your ATA.
@@ -239,8 +251,17 @@ Afterwards:
 | `./setup.sh status` | What is running, registrations, recent calls and faxes |
 | `./setup.sh status --show-password` | The same, plus the ATA's password |
 | `./setup.sh logs` | Follow the logs |
+| `./setup.sh update` | Update to the newest version now |
+| `./setup.sh autoupdate on` / `off` | Update by itself every night, or not |
 | `./setup.sh restart` / `stop` | Restart or stop it |
 | `./setup.sh uninstall` | Remove the containers and images (settings stay) |
+
+**Automatic updates** are off unless you say yes when it asks. Each night
+between 4 and 6 it then looks for a newer version, builds it while the old one
+keeps answering, waits until no call is on, and switches over. If the new
+version does not build or start, it goes back to the one before and waits for
+a newer one. Your settings and BBS are kept. What it did is in
+`deploy/logs/update.log`. On Windows, run the installer again to update.
 
 Settings and passwords are kept in `deploy/generated/`, readable only by
 you. The first build takes several minutes. See
@@ -418,8 +439,8 @@ A terminal program (`ATDT5551000`) shows CONNECT, but only a PPP dialler
 gets a network connection. `CONNECT 115200` is the serial port's speed, not
 the line's.
 
-To greet those callers with menus of your own instead, see
-[Make your own BBS](docs/make-a-bbs.md): how it works, with a complete example.
+To greet those callers with a BBS of your own, choose it in `setup.sh` and see
+[Make your own BBS](docs/make-a-bbs.md).
 
 Several modems can call at once: each call runs in its own process with its
 own training, error correction and PPP. Two modems can share one Windows
@@ -444,7 +465,7 @@ Run the tests:
 ```sh
 cargo test --release --manifest-path third_party/BinModem/Cargo.toml -p binmodemffi -p datapump -p ec
 cmake --build build --target legacy_detect_test && ./build/legacy_detect_test
-python3 -m pytest server-files/tests     # the audio pacer
+python3 -m pytest server-files/tests     # the audio pacer, and handing callers to a BBS or PPP
 docker build -f deploy/faxd/Dockerfile .  # builds faxd and runs its V.34 and G3 loopback tests
 ```
 

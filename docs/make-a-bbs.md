@@ -1,24 +1,46 @@
 # Make your own BBS
 
-When a modem connects, the answerer starts one program and gives it the call.
-Normally that program is `scripts/ppp-slirp.py`, which puts the caller on the
-internet. Give it a program of your own and callers with a terminal program get
-your BBS instead. It can be in any language; the example here is Python and
-needs nothing installed.
+There is no ready-made BBS in this project. The answerer does the modem part and
+hands the caller to a program of yours: **you write it yourself, or have an AI
+write it for you**. This page has a small example to start from and a text to
+give to an AI.
+
+## Turn it on
+
+Run `./setup.sh` (or `install.sh`, if you have not installed yet) and choose what
+modem callers get:
+
+| Choice | A caller gets |
+|---|---|
+| **a) PPP only** | The internet, as before |
+| **b) BBS + PPP** | Your BBS in a terminal program; the internet for a computer that dials in |
+| **c) BBS only** | Your BBS, and no internet |
+
+With b or c, setup puts the example below in `deploy/bbs/my-bbs.py`. Write your own
+BBS over it. The next caller gets the new one; nothing needs a restart. Updates
+never touch that folder.
+
+With b, the server listens for up to five seconds to see whether a computer starts
+PPP. A person can press Enter to get the BBS sooner.
 
 ## How it works
 
-- `--pppd /path/to/program` names the program. It must be executable, and each
-  call gets its own copy, so several callers can be on at once.
+- Each caller gets their own copy of your program, so several can be on at once.
 - The caller is **file descriptor 45**, a two-way socket. What you write goes to
-  their screen; what you read is what they typed. The answerer does the modem
-  part: training, error correction and compression.
-- The program is started with pppd's arguments. Ignore them.
+  their screen; what you read is what they typed. Training, error correction and
+  compression are done for you.
 - Reading nothing (end of file) means the caller hung up.
-- When your program ends, the call ends **at once**. Wait a few seconds after the
-  last words, or the caller never sees them.
-- What it prints to standard output or error goes to
-  `pppd-call<number>.log` in the `--log-dir` folder, not to the caller.
+- When your program ends, the call ends. If it ends with **exit code 10**, the
+  caller gets the internet (PPP) instead, if you chose BBS + PPP.
+- `V90_SERVICE` in the environment is `both` or `bbs`, your choice in setup.
+- What you print goes to `deploy/logs/pppd-call<number>.log`, not to the caller.
+  Mistakes in the program show up there too.
+- Files you write next to the program are kept. It runs as the owner of that
+  folder, in the modem's container, which has Python 3 and nothing else to
+  import.
+- Another language works too: set `BBS_PROGRAM` in `deploy/generated/answerer.env`
+  to a program that can run in the container, such as `/bbs/my-bbs`, and run
+  `./setup.sh restart`. (Running `./setup.sh` again takes that line out.)
 
 Good to know about terminals:
 
@@ -26,16 +48,41 @@ Good to know about terminals:
 - Nothing shows what callers type unless you send it back.
 - Colours are ANSI codes, such as `\x1b[1;33m` for yellow and `\x1b[0m` for
   normal.
-- Dial-up networking (Windows, `pppd`) starts talking PPP by itself. The example
-  notices, and hands the call to `ppp-slirp.py`, so the same number works for
-  both.
 
-## The code
+## Let an AI write it
 
-Save this as `my-bbs.py`:
+Give an AI the text below, with your own wishes in the last part, and save its
+answer as `deploy/bbs/my-bbs.py`. Read it and try it before you let callers in: you
+are the one who puts it on the phone line.
+
+```text
+Write a BBS in one Python 3 file, using only the standard library.
+- One copy of the program runs for each caller. The caller is file descriptor
+  45: use socket.socket(fileno=45). Do not use input(), print() or a listening
+  port for the caller.
+- The caller has an 80x24 ANSI terminal on a slow modem. End lines with \r\n.
+  Enter arrives as \r, Backspace as \x08 or \x7f. Echo what they type yourself.
+- Reading b"" means they hung up: end the program. Also end it after 5 minutes
+  without a key.
+- When the program ends, the call ends. sys.exit(10) gives the caller the
+  internet (PPP); offer that only if the environment variable V90_SERVICE is
+  "both".
+- Keep files next to the program. Several copies run at once, so use sqlite3
+  or lock the files.
+- Callers are strangers: limit how long texts can be, remove control characters
+  from what they type, never put it in a shell command or a file name, and
+  store passwords only as salted hashes (hashlib.scrypt).
+
+What I want on my BBS:
+(menus, message boards, games, the name, the colours...)
+```
+
+## The example
+
+This is `scripts/example-bbs.py`:
 
 ```python
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """A small BBS for V90AnswererSoftModem: a menu, a guestbook and the internet."""
 import os
 from pathlib import Path
@@ -46,11 +93,10 @@ import time
 
 NAME = "MY FIRST BBS"
 GUESTBOOK = Path(__file__).resolve().with_name("guestbook.txt")
-INTERNET = os.environ.get("PPP_PROGRAM", "/opt/v90/ppp-slirp.py")
 IDLE = 300                                    # hang up after 5 quiet minutes
 YELLOW, CYAN, NORMAL = "\x1b[1;33m", "\x1b[1;36m", "\x1b[0m"
 
-call = socket.socket(fileno=os.dup(45))       # 45 itself stays open for PPP
+call = socket.socket(fileno=45)               # the caller
 
 
 def say(text=""):
@@ -62,7 +108,7 @@ def key():
     ready, _, _ = select.select([call], [], [], IDLE)
     data = call.recv(1) if ready else b""
     if not data:
-        raise SystemExit
+        sys.exit()
     return data.decode("latin-1")
 
 
@@ -84,24 +130,6 @@ def ask(question, longest=60):
             call.sendall(k.encode())
 
 
-def dialler():
-    """Is this a computer that wants PPP? Looks at what came without taking it."""
-    end = time.time() + 3
-    while time.time() < end:
-        if select.select([call], [], [], 0.2)[0]:
-            data = call.recv(64, socket.MSG_PEEK)
-            if not data:
-                raise SystemExit
-            if b"\x7e\xff" in data or b"\xff\x7d\x23" in data:
-                return True
-            time.sleep(0.1)
-    return False
-
-
-def internet():
-    os.execv(INTERNET, [INTERNET, *sys.argv[1:]])      # this program becomes the PPP one
-
-
 def guestbook(name):
     say()
     lines = GUESTBOOK.read_text().splitlines() if GUESTBOOK.exists() else []
@@ -115,8 +143,7 @@ def guestbook(name):
 
 
 def main():
-    if dialler():
-        internet()
+    internet = os.environ.get("V90_SERVICE") == "both"
     say(f"{NORMAL}\x1b[2J\x1b[H{YELLOW}*** {NAME} ***{NORMAL}")
     say()
     name = ask("What is your name? ", 20) or "Guest"
@@ -125,19 +152,19 @@ def main():
         say()
         say(f"{CYAN}[G]{NORMAL} Guestbook")
         say(f"{CYAN}[T]{NORMAL} What time is it")
-        say(f"{CYAN}[I]{NORMAL} Go on the internet (PPP)")
+        if internet:
+            say(f"{CYAN}[I]{NORMAL} Go on the internet (PPP)")
         say(f"{CYAN}[X]{NORMAL} Log off")
         choice = ask("Your choice: ", 1).upper()
         if choice == "G":
             guestbook(name)
         elif choice == "T":
             say(time.strftime("It is %H:%M on %A."))
-        elif choice == "I":
+        elif choice == "I" and internet:
             say("Start your PPP dialler now.")
-            internet()
+            sys.exit(10)                      # 10 means: give this caller PPP
         elif choice == "X":
             say(f"Goodbye {name}, call again!")
-            time.sleep(4)                     # let the last words reach them
             return
 
 
@@ -153,14 +180,15 @@ and an `elif` for its key.
 ## Try it without a modem
 
 This makes your own terminal the caller. Save it as `try-bbs.py` beside
-`my-bbs.py`:
+`my-bbs.py`, and run `python3 try-bbs.py` in that folder. Choose `X` to stop.
 
 ```python
 import os, select, socket, subprocess, termios, tty
 
 caller, bbs = socket.socketpair()
 os.dup2(bbs.fileno(), 45)
-subprocess.Popen(["./my-bbs.py"], pass_fds=[45])
+subprocess.Popen(["python3", "my-bbs.py"], pass_fds=[45],
+                 env={**os.environ, "V90_SERVICE": "both"})
 bbs.close()
 os.close(45)
 before = termios.tcgetattr(0)
@@ -181,49 +209,14 @@ finally:
     termios.tcsetattr(0, termios.TCSADRAIN, before)
 ```
 
-```sh
-chmod +x my-bbs.py
-python3 try-bbs.py
-```
+## Without setup.sh
 
-The menu comes after three seconds, the time it waits for a PPP dialler. Choose
-`X` to stop.
-
-## Put it on your answerer
-
-### Installed with setup.sh
-
-1. Put `my-bbs.py` in a new folder, `deploy/my-bbs/`, and run
-   `chmod +x deploy/my-bbs/my-bbs.py`. The guestbook is kept there too.
-2. In `deploy/compose.yaml`, under `answerer:`, change the `--pppd` program and
-   add the folder:
-
-   ```yaml
-       command: ["--listen", "127.0.0.1", "--port", "${ANSWERER_PORT}", "--v90", "--v34",
-                 "--pppd", "/my-bbs/my-bbs.py",
-       # ...the rest of command stays the same...
-       volumes:
-         - ./my-bbs:/my-bbs
-         - ./logs:/var/log/v90
-         - ./handoff:/handoff
-   ```
-
-3. Run `./setup.sh restart`. This ends any call that is on.
-
-Later changes to `my-bbs.py` need no restart: the next call runs the new one.
-
-`install.sh` will not update over a changed `compose.yaml`. Before an update run
-`git stash`, and after it `git stash pop` and `./setup.sh restart`.
-
-### Native build
+Give `sm_daemon` the program that chooses between your BBS and PPP:
 
 ```sh
-PPP_PROGRAM="$PWD/scripts/ppp-slirp.py" ./build/sm_daemon --listen 127.0.0.1 --port 9093 \
-    --v90 --v34 --pppd "$PWD/my-bbs.py" --log-dir /tmp/v90
+V90_SERVICE=both BBS_PROGRAM="$PWD/my-bbs.py" ./build/sm_daemon --listen 127.0.0.1 --port 9093 \
+    --v90 --v34 --pppd "$PWD/scripts/answer-call.py" --log-dir /tmp/v90
 ```
-
-Then dial in with a terminal program (HyperTerminal, PuTTY on the modem's serial
-port, `minicom`): `ATDT` and your modem number.
 
 ## Before you let everybody in
 
@@ -231,6 +224,3 @@ Anyone who can dial your number can use what you write. Never put what a caller
 typed into a shell command or a file name, keep a limit on how long texts can be,
 and remove control characters from anything other callers will see. The example
 does this in `ask`.
-
-If a call connects and hangs up straight away, look at
-`pppd-call<number>.log`: a mistake in the program shows up there.

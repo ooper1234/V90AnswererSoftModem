@@ -24,6 +24,7 @@ scripts/multilink/client.json
 /third_party/BinModemLatest/
 /deploy/handoff/
 /deploy/fax/
+/deploy/bbs/
 
 # Release files built by tools/setup-windows/build.sh
 /dist/

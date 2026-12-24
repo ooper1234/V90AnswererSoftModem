@@ -11,3 +11,4 @@ deploy/generated
 deploy/logs
 deploy/fax
 deploy/handoff
+deploy/bbs

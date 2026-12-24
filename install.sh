@@ -11,7 +11,8 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 #   bash install.sh --help          what it does
 #   V90_BRANCH=main bash install.sh a branch or tag other than main
 #
-# Run it again later to update: your answers (deploy/generated/) are kept.
+# Run it again later to update: your answers (deploy/generated/) and your BBS
+# (deploy/bbs/) are kept. Setup offers to do that by itself every night.
 
 set -euo pipefail
 
@@ -50,8 +51,14 @@ It downloads the server's code from
 and then runs its setup.sh, which asks a few questions and builds and starts
 the server in Docker (it offers to install Docker if it is missing).
 
-Run it again later to update to the newest version: your saved answers are
-kept. Anything after the folder is passed on to setup.sh.
+It asks what your callers get: the internet (PPP), a BBS and the internet, or
+only a BBS. There is no ready-made BBS: you write it yourself or have an AI
+write it (docs/make-a-bbs.md). You can change your answer later.
+
+Run it again later to update to the newest version: your saved answers and
+your BBS are kept. It can also update itself every night, if you say yes when
+it asks (or later: ./setup.sh autoupdate on). Anything after the folder is
+passed on to setup.sh.
 EOF
 }
 
@@ -73,7 +80,7 @@ fetch_tarball() {
     [ -f "$src/setup.sh" ] || die "The download does not look like the modem server."
     mkdir -p "$DIR" || die "Could not create $DIR. Choose a folder you can write to: bash $ME /path/to/folder"
     # Over what is there, keeping its saved answers and anything generated.
-    tar -C "$src" -cf - --exclude=./deploy/generated . | tar -C "$DIR" -xf -
+    tar -C "$src" -cf - --exclude=./deploy/generated --exclude=./deploy/bbs . | tar -C "$DIR" -xf -
 }
 
 # git (or at least curl or wget) to download with; offer to install git.
@@ -106,8 +113,12 @@ main() {
     bold "V.90 modem server installer"
     info "This puts a dial-up modem server on this machine, in three parts:"
     info "  1. downloads the server's code into the folder below"
-    info "  2. asks a few questions about your setup (a few minutes)"
+    info "  2. asks a few questions about your setup (a few minutes), such as whether"
+    info "     callers get PPP only, BBS + PPP or a BBS only, and automatic updates"
     info "  3. builds and starts it in Docker (offering to install Docker if needed)"
+    echo
+    warn "A BBS is not included: if you choose one, you have to write it yourself or"
+    warn "have an AI write it for you. PPP (the internet) works by itself."
     echo
     info "Code:   $REPO ($BRANCH)"
     info "Folder: $DIR"

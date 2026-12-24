@@ -284,6 +284,16 @@ line_flags() {
     esac
 }
 
+# SERVICE (both, bbs or ppp) -> BBS and PPP, y or n.
+service_flags() {
+    : "${SERVICE:=ppp}"
+    case $SERVICE in
+        both) BBS=y; PPP=y ;;
+        bbs) BBS=y; PPP=n ;;
+        *) BBS=n; PPP=y ;;
+    esac
+}
+
 need_setup() { [ -f "$GEN/stack.env" ] || die "Not set up yet. Run ./setup.sh first."; }
 
 # --- the questions ----------------------------------------------------------
@@ -501,6 +511,29 @@ questions() {
     fi
 
     if [ "$MODEM" = y ]; then
+        echo; section "What modem callers get"
+        warn "There is no ready-made BBS in here. If you want one, you have to write it"
+        warn "yourself or have an AI write it for you. The internet (PPP) needs nothing."
+        info "How to make a BBS, with an example: docs/make-a-bbs.md"
+        info "a) PPP only: callers' computers get the internet."
+        info "b) BBS + PPP: your own BBS for callers with a terminal program, and the"
+        info "   internet for computers that dial in."
+        info "c) BBS only: your own BBS, and no internet for callers."
+        local serve_def=a
+        case ${SERVICE:-} in both) serve_def=b ;; bbs) serve_def=c ;; esac
+        ask_choice m "What should callers get: a, b or c" "$serve_def" a b c
+        case $m in a) SERVICE=ppp ;; b) SERVICE=both ;; c) SERVICE=bbs ;; esac
+        if [ "$SERVICE" != ppp ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
+            echo
+            info "Setup puts a small example in deploy/bbs/my-bbs.py, so that callers get"
+            info "something until you replace it with your own."
+            local yn; ask_yes yn "The BBS is yours to write (by hand or with an AI). Go on with it?" y
+            [ "$yn" = y ] || { SERVICE=ppp; info "PPP only, then. Run $CMD again if you change your mind."; }
+        fi
+        service_flags
+    fi
+
+    if [ "$MODEM" = y ] && [ "$PPP" = y ]; then
         echo; section "Dial-up login"
         info "Once a modem connects, the caller's computer starts its internet connection"
         info "(PPP), which can ask for a username and password."
@@ -531,6 +564,15 @@ questions() {
         info "The station name is shown on the sending fax machine's display and report."
         ask_check FAX_ID "Station name (up to 20 characters)" "${FAX_ID:-SoftFax}" '^[A-Za-z0-9 +._-]{1,20}$' \
             "Use up to 20 letters, digits, spaces or + . _ - in the station name."
+    fi
+
+    if can_autoupdate; then
+        echo; section "Automatic updates"
+        info "Once a night this machine can look for a newer version of the server and"
+        info "install it. It waits while a call is on, keeps your settings and your BBS,"
+        info "and goes back to the version before if the new one does not start."
+        info "The code comes from $(update_source)."
+        ask_yes AUTO_UPDATE "Update automatically?" "${AUTO_UPDATE:-n}"
     fi
 }
 
@@ -569,10 +611,17 @@ summary() {
     if [ "$MODEM" = y ]; then
         row "Extra modem modes" "x2 $(onoff "$X2"), K56flex $(onoff "$K56"), PCM upstream $(onoff "$PCM_UP"),"
         row "" "Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")"
-        if [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)"
+        case $SERVICE in
+            both) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), and the internet (PPP)" ;;
+            bbs) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), no internet" ;;
+            *) row "Callers get" "the internet (PPP)" ;;
+        esac
+        if [ "$PPP" = n ]; then :
+        elif [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)"
         else row "Dial-up login" "none (anyone who calls gets online)"; fi
     fi
     if [ "$FAX" = y ]; then row "Fax station name" "\"$FAX_ID\""; fi
+    if can_autoupdate; then row "Automatic updates" "$(onoff "${AUTO_UPDATE:-n}")"; fi
     return 0
 }
 
@@ -580,14 +629,18 @@ summary() {
 
 write_configs() {
     umask 077
-    mkdir -p "$GEN" "$DEPLOY/logs"
+    mkdir -p "$GEN" "$DEPLOY/logs" "$DEPLOY/bbs"
+    # Something to start from; never over a BBS that is there.
+    if [ "$MODEM" = y ] && [ "$BBS" = y ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
+        cp "$ROOT/scripts/example-bbs.py" "$DEPLOY/bbs/my-bbs.py"
+    fi
     chmod 700 "$GEN"
 
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
                  TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID \
-                 PPP_LOGIN PPP_USER PPP_PASSWORD; do
+                 PPP_LOGIN PPP_USER PPP_PASSWORD SERVICE AUTO_UPDATE; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
@@ -601,6 +654,7 @@ write_configs() {
             fax) printf 'COMPOSE_PROFILES=fax\nFAX_TARGET=\nFAX_ID=%s\n' "$FAX_ID" ;;
             *) printf 'COMPOSE_PROFILES=modem\nFAX_TARGET=\n' ;;
         esac
+        if [ "$BBS" = y ]; then echo "CALL_PROGRAM=/opt/v90/answer-call.py"; fi
     } > "$GEN/stack.env"
 
     yes1() { [ "$1" = y ] && echo 1 || echo 0; }
@@ -627,8 +681,10 @@ V92_PCM_ECHO=$(yes1 "$PCM_UP")
 # A fax's V.8 call menu is left unanswered and handed to the fax answerer.
 V90_FAX_HANDOFF=$( [ "$LINE_MODE" = both ] && echo 1 || echo 0 )
 EOF
+    # What callers get: the BBS, the internet (PPP) or both.
+    printf 'V90_SERVICE=%s\n' "$SERVICE" >> "$GEN/answerer.env"
     # The dial-up login, single-quoted so Compose takes it as it is.
-    if [ "$MODEM" = y ] && [ "$PPP_LOGIN" = y ]; then
+    if [ "$MODEM" = y ] && [ "$PPP" = y ] && [ "$PPP_LOGIN" = y ]; then
         printf "# PPP asks callers for this login (PAP).\nPPP_USER='%s'\nPPP_PASSWORD='%s'\n" "$PPP_USER" "$PPP_PASSWORD" >> "$GEN/answerer.env"
     fi
 
@@ -895,7 +951,14 @@ instructions() {
         step "Check this machine's firewall"
         info "   If it has one turned on, allow UDP port $SIP_PORT and UDP $RTP_START-$RTP_END."
     fi
-    if [ "${MODEM:-y}" = y ]; then
+    if [ "${MODEM:-y}" = y ] && [ "$BBS" = y ]; then
+        step "Make your BBS"
+        info "   It is deploy/bbs/my-bbs.py, a small example for now. Write your own over it,"
+        info "   by hand or with an AI: docs/make-a-bbs.md shows how. The next caller gets"
+        info "   the new one, without a restart."
+        info "   Call it with a terminal program (HyperTerminal, minicom, BinModem...)."
+    fi
+    if [ "${MODEM:-y}" = y ] && [ "$PPP" = y ]; then
         step "Set up the dial-up connection on the calling computer"
         if [ "${PPP_LOGIN:-n}" = y ]; then
             info "   Username: $PPP_USER   Password: the one you chose"
@@ -914,6 +977,7 @@ instructions() {
     row "  $CMD status" "is it running? recent calls"
     row "  $CMD logs" "watch calls as they happen"
     row "  $CMD" "change settings"
+    if can_autoupdate; then row "  $CMD update" "update now"; fi
     row "  $CMD help" "all the commands"
 }
 
@@ -930,6 +994,157 @@ load_settings() {
         if [ -f "$SETTINGS" ] && [ "${FAX:-n}" != y ]; then LINE_MODE=modem; else LINE_MODE=both; fi
     fi
     line_flags
+    # A server set up before there was a BBS stays as it was: PPP only.
+    if [ -z "${SERVICE:-}" ] && [ -f "$SETTINGS" ]; then SERVICE=ppp; fi
+    : "${AUTO_UPDATE:=}"
+    service_flags
+}
+
+# --- updates ----------------------------------------------------------------
+
+BRANCH=${V90_BRANCH:-$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || echo main)}
+TIMER=v90modem-update
+UPDATE_LOG=$DEPLOY/logs/update.log
+
+# Updating by itself needs a copy made with git, and systemd or cron. (The
+# Windows installer runs this in a helper container, which has neither.)
+can_autoupdate() {
+    [ -z "${V90_SETUP_CMD:-}" ] && [ -d "$ROOT/.git" ] && command -v git >/dev/null 2>&1 \
+        && { [ -d /run/systemd/system ] || command -v crontab >/dev/null 2>&1; }
+}
+
+update_source() { git -C "$ROOT" remote get-url origin 2>/dev/null | sed -E 's#//[^/@]*@#//#'; }
+
+# Turn the nightly update on or off, as AUTO_UPDATE says. It runs as the
+# person who set the server up, not as root.
+apply_autoupdate() {
+    can_autoupdate || return 0
+    local on=${AUTO_UPDATE:-n} units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+    if [ -d /run/systemd/system ] && systemctl --user show-environment >/dev/null 2>&1; then
+        if [ "$on" = y ]; then
+            mkdir -p "$units"
+            printf '[Unit]\nDescription=Update the V.90 modem server\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/env bash "%s" update --auto\n' \
+                "$ROOT/setup.sh" > "$units/$TIMER.service"
+            printf '[Unit]\nDescription=Update the V.90 modem server every night\n\n[Timer]\nOnCalendar=*-*-* 04:00\nRandomizedDelaySec=2h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n' \
+                > "$units/$TIMER.timer"
+            systemctl --user daemon-reload && systemctl --user enable --now "$TIMER.timer" >/dev/null 2>&1 \
+                || { warn "The nightly update could not be switched on."; return 0; }
+            # Without this a user's timers stop when they log out.
+            loginctl enable-linger "$(id -un)" >/dev/null 2>&1 \
+                || warn "Updates run only while you are logged in. To change that: sudo loginctl enable-linger $(id -un)"
+        elif [ -e "$units/$TIMER.timer" ]; then
+            systemctl --user disable --now "$TIMER.timer" >/dev/null 2>&1 || true
+            rm -f "$units/$TIMER.timer" "$units/$TIMER.service"
+            systemctl --user daemon-reload || true
+        fi
+    elif command -v crontab >/dev/null 2>&1; then
+        local old new
+        old=$(crontab -l 2>/dev/null || true)
+        new=$(printf '%s\n' "$old" | grep -v "# $TIMER\$" || true)
+        if [ "$on" = y ]; then
+            new=$(printf '%s\n%d %d * * * bash "%s" update --auto # %s' "$new" $((RANDOM % 60)) $((4 + RANDOM % 2)) "$ROOT/setup.sh" "$TIMER")
+        fi
+        [ "$new" = "$old" ] || printf '%s\n' "$new" | sed '/./,$!d' | crontab -
+    elif [ "$on" = y ]; then
+        warn "Neither systemd nor cron can be used here, so updates are not automatic."
+        return 0
+    fi
+    if [ "$on" = y ]; then good "Automatic updates are on (every night, between 4 and 6). $CMD autoupdate off stops them."; fi
+}
+
+calls_now() {
+    "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "core show channels count" 2>/dev/null | awk '/active call/ {print $1; exit}'
+}
+
+# Is every part that should run still running, a little after starting?
+parts_up() {
+    local c want=(v90modem-asterisk)
+    [ "$MODEM" = y ] && want+=(v90modem-pacer v90modem-answerer)
+    [ "$FAX" = y ] && want+=(v90modem-faxd)
+    wait_ready || return 1
+    sleep 10
+    for c in "${want[@]}"; do
+        [ "$("${DOCKER[@]}" inspect -f '{{.State.Running}} {{.RestartCount}}' "$c" 2>/dev/null)" = "true 0" ] || return 1
+    done
+}
+
+IMAGES=(v90modem-asterisk v90modem-answerer v90modem-faxd)
+
+# update [--auto]: fetch, build, and swap in the new version. The calls keep
+# being answered by the old one until the new one is built.
+cmd_update() {
+    local auto=n old new i
+    [ "${1-}" = --auto ] && auto=y
+    need_setup
+    [ -d "$ROOT/.git" ] && command -v git >/dev/null 2>&1 \
+        || die "This copy was not made with git, so run install.sh again to update it."
+    exec 9>"$GEN/update.lock"
+    if command -v flock >/dev/null 2>&1; then flock -n 9 || die "An update is already running."; fi
+    if [ "$auto" = y ]; then
+        mkdir -p "$DEPLOY/logs"
+        [ "$(stat -c %s "$UPDATE_LOG" 2>/dev/null || echo 0)" -lt 2000000 ] || mv -f "$UPDATE_LOG" "$UPDATE_LOG.old"
+        exec >> "$UPDATE_LOG" 2>&1 </dev/null
+        echo "--- $(date '+%F %T')"
+        export GIT_TERMINAL_PROMPT=0
+        docker info >/dev/null 2>&1 || die "Docker cannot be used without a password by $(id -un), so nothing was updated.
+       To allow it: sudo usermod -aG docker $(id -un), then log in again."
+    fi
+    find_docker; load_settings; derive_ports
+    if [ "$auto" = y ] && [ "$("${DOCKER[@]}" inspect -f '{{.State.Running}}' v90modem-asterisk 2>/dev/null)" != true ]; then
+        info "The server is stopped, so it is left alone."; return 0
+    fi
+    git -C "$ROOT" fetch --quiet origin "$BRANCH" || die "Could not reach the server's code. Nothing was changed."
+    old=$(git -C "$ROOT" rev-parse HEAD); new=$(git -C "$ROOT" rev-parse FETCH_HEAD)
+    if [ "$old" = "$new" ] || git -C "$ROOT" merge-base --is-ancestor "$new" "$old"; then good "Already the newest version."; return 0; fi
+    if [ "$auto" = y ] && [ "$(cat "$GEN/update.failed" 2>/dev/null)" = "$new" ]; then
+        info "Version ${new:0:9} did not start last time; waiting for a newer one."; return 0
+    fi
+    if ! git -C "$ROOT" diff --quiet HEAD; then
+        die "Files here have been edited, so nothing was updated. See them with: git -C $ROOT status"
+    fi
+    bold "Updating from ${old:0:9} to ${new:0:9}"
+    git -C "$ROOT" log --format='  - %s' -n 20 "$old..$new" | cat
+    [ "$auto" = y ] || check_disk
+    # The running version is kept as :previous; the one before that goes.
+    for i in "${IMAGES[@]}"; do
+        local before; before=$("${DOCKER[@]}" image inspect -f '{{.Id}}' "$i:previous" 2>/dev/null || true)
+        "${DOCKER[@]}" tag "$i" "$i:previous" 2>/dev/null || continue
+        [ -z "$before" ] || "${DOCKER[@]}" rmi "$before" >/dev/null 2>&1 || true
+    done
+    git -C "$ROOT" merge --ff-only --quiet "$new" || die "This copy has its own commits, so it cannot simply be updated."
+    # The rest is done by the new version's own setup.sh.
+    exec bash "$ROOT/setup.sh" finish-update "$old" "$auto"
+}
+
+finish_update() {
+    local old=$1 auto=$2 i restart=n
+    find_docker; load_settings; derive_ports
+    write_configs
+    if compose build; then
+        # Not in the middle of anyone's call: wait for up to 3 hours.
+        for i in $(seq 1 360); do
+            [ "$(calls_now || true)" = "" ] || [ "$(calls_now || true)" = 0 ] && break
+            [ "$i" != 1 ] || info "A call is on; waiting for it to end."
+            sleep 30
+        done
+        if [ "$i" != 360 ]; then
+            if compose up -d --force-recreate && parts_up; then
+                rm -f "$GEN/update.failed"
+                good "Updated."
+                return 0
+            fi
+            warn "The new version did not start properly."
+            restart=y
+            git -C "$ROOT" rev-parse HEAD > "$GEN/update.failed"
+        else warn "There was a call on all the time; trying again tomorrow."; fi
+    else warn "The new version could not be built."; git -C "$ROOT" rev-parse HEAD > "$GEN/update.failed"; fi
+    info "Going back to the version before."
+    git -C "$ROOT" reset --quiet --keep "$old"
+    for i in "${IMAGES[@]}"; do
+        if "${DOCKER[@]}" image inspect "$i:previous" >/dev/null 2>&1; then "${DOCKER[@]}" tag "$i:previous" "$i"; fi
+    done
+    # Without a restart the old version is still running, perhaps with a call.
+    exec bash "$ROOT/setup.sh" back-to-previous "$restart"
 }
 
 cmd_setup() {
@@ -1013,6 +1228,7 @@ cmd_setup() {
         echo; warn "The server is running, but something above needs a look."
         warn "$CMD logs shows what each part is doing (Ctrl-C stops watching)."
     fi
+    apply_autoupdate
     instructions
 }
 
@@ -1038,7 +1254,7 @@ cmd_status() {
     if [ "${1-}" = --show-password ]; then
         echo; bold "Passwords"
         if [ "${USE_ATA:-n}" = y ]; then row "ATA password" "$ATA_PASS"; fi
-        if [ "${MODEM:-y}" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
+        if [ "${MODEM:-y}" = y ] && [ "$PPP" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
         if [ "${USE_ATA:-n}" != y ] && [ "${PPP_LOGIN:-n}" != y ]; then info "(no passwords to show)"; fi
     fi
     instructions again
@@ -1052,6 +1268,8 @@ usage() {
         "$CMD status" "is it running? recent calls, how to connect" \
         "$CMD status --show-password" "the same, also showing the passwords" \
         "$CMD logs" "watch the server work (Ctrl-C stops watching)" \
+        "$CMD update" "update to the newest version now" \
+        "$CMD autoupdate on|off" "update by itself every night, or not" \
         "$CMD restart" "restart it (also after editing its config files)" \
         "$CMD stop" "stop answering calls (restart starts it again)" \
         "$CMD uninstall" "remove its containers and images (settings stay)" \
@@ -1064,6 +1282,18 @@ main() {
     case ${1-setup} in
         setup|"") cmd_setup ;;
         status) shift; cmd_status "$@" ;;
+        update) shift; cmd_update "$@" ;;
+        finish-update) shift; finish_update "$@" ;;
+        back-to-previous)
+            find_docker; load_settings; derive_ports; write_configs
+            [ "${2-y}" != y ] || compose up -d --force-recreate --no-build ;;
+        autoupdate)
+            need_setup; load_settings
+            can_autoupdate || die "This copy cannot update by itself: it needs git, and systemd or cron."
+            case ${2-} in on) AUTO_UPDATE=y ;; off) AUTO_UPDATE=n ;; *) die "Type: $CMD autoupdate on, or: $CMD autoupdate off" ;; esac
+            sed -i '/^AUTO_UPDATE=/d' "$SETTINGS"; printf 'AUTO_UPDATE=%s\n' "$AUTO_UPDATE" >> "$SETTINGS"
+            apply_autoupdate
+            [ "$AUTO_UPDATE" = y ] || good "Automatic updates are off." ;;
         logs)
             find_docker; need_setup
             info "Showing the server's messages as they happen. Ctrl-C stops watching"
@@ -1087,6 +1317,7 @@ main() {
             local yn; ask_yes yn "Remove the modem server's containers and images?" n
             if [ "$yn" = y ]; then
                 compose down --rmi local
+                AUTO_UPDATE=n; apply_autoupdate
                 echo; good "Removed. To delete the saved settings too: rm -rf $GEN"
             else
                 info "Nothing removed."

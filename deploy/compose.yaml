@@ -64,12 +64,14 @@ services:
     restart: unless-stopped
     env_file: ./generated/answerer.env
     command: ["--listen", "127.0.0.1", "--port", "${ANSWERER_PORT}", "--v90", "--v34",
-              "--pppd", "/opt/v90/ppp-slirp.py",
+              "--pppd", "${CALL_PROGRAM:-/opt/v90/ppp-slirp.py}",
               "--local-ip", "10.0.2.2", "--peer-ip", "10.0.2.15", "--dns1", "10.0.2.3",
               "--log-dir", "/var/log/v90", "--debug"]
     environment:
       V90_FAX_HANDOFF_DIR: /handoff
     volumes:
+      # Your own BBS, if there is one: my-bbs.py and what it keeps.
+      - ./bbs:/bbs
       - ./logs:/var/log/v90
       - ./handoff:/handoff
     logging:
