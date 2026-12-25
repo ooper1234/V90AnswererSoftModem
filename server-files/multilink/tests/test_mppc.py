@@ -92,3 +92,94 @@ def test_a_known_stream_decodes():
     body = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
     head = (mppc.FLAG_A | mppc.FLAG_B | mppc.FLAG_C).to_bytes(2, 'big')
     assert mppc.Decompressor().decompress(head + body) == b'ababab\xff'
+
+
+class RingCompressor(mppc.Compressor):
+    """What Windows does: on a move to the front it keeps the old history and
+    goes on matching against it, across the end of the ring."""
+
+    def __init__(self):
+        super().__init__()
+        self.total = 0          # bytes in the history since the last flush
+        self.wrapped_copies = 0
+
+    def compress(self, packet):
+        flags = 0
+        if self.flush_next:
+            flags = mppc.FLAG_A | mppc.FLAG_B
+            self.hist, self.pos, self.total = bytearray(mppc.HISTORY), 0, 0
+            self.flush_next = False
+        if self.pos + len(packet) > mppc.HISTORY:
+            flags |= mppc.FLAG_B
+            self.pos = 0
+        bits, i, ring = mppc._Bits(), 0, bytearray(self.hist)
+        while i < len(packet):
+            best, best_off = 0, 0
+            at = self.pos + i
+            for off in list(range(1, 200)) + list(range(200, mppc.HISTORY, 7)):
+                if off > at and self.total < mppc.HISTORY:
+                    break
+                trial, n = {}, 0
+                while i + n < len(packet):
+                    src = (at - off + n) % mppc.HISTORY
+                    if trial.get(src, ring[src]) != packet[i + n]:
+                        break
+                    trial[at + n] = packet[i + n]
+                    n += 1
+                if n > best:
+                    best, best_off = n, off
+            if best >= 3:
+                mppc._put_copy(bits, best_off, best)
+                self.wrapped_copies += best_off > at
+            else:
+                best = 1
+                mppc._put_literal(bits, packet[i])
+            ring[at:at + best] = packet[i:i + best]
+            i += best
+        self.hist = ring
+        self.pos += len(packet)
+        if flags & mppc.FLAG_B and not flags & mppc.FLAG_A:
+            self.total = mppc.HISTORY
+        count, self.count = self.count, (self.count + 1) & mppc.COUNT_MASK
+        return (flags | mppc.FLAG_C | count).to_bytes(2, 'big') + bits.done()
+
+
+def ack_stream(seed, count):
+    """TCP-like packets: nearly the same header again and again, some data."""
+    r = random.Random(seed)
+    head = bytearray(b'\x00\x21\x45\x00\x00\x28' + bytes(r.randrange(256) for _ in range(36)))
+    for n in range(count):
+        head[6:8] = n.to_bytes(2, 'big')
+        head[12:14] = bytes(r.randrange(256) for _ in range(2))
+        body = bytes(r.choice(b'GET /abcdef') for _ in range(r.choice((0, 0, 0, 30, 300))))
+        yield bytes(head) + body
+
+
+def test_copies_reach_back_over_the_end_after_a_move_to_the_front():
+    # 2026-12-25: 14 of a Windows caller's packets were thrown away for this.
+    c, d = RingCompressor(), mppc.Decompressor()
+    for p in ack_stream(4, 400):
+        assert d.decompress(c.compress(p)) == p
+    assert c.wrapped_copies > 5
+
+
+def test_a_copy_may_run_across_the_end_of_the_ring():
+    d = mppc.Decompressor()
+    c = mppc.Compressor()
+    d.decompress(c.compress(b'-' * (mppc.HISTORY - 4) + b'WXYZ'))
+    bits = mppc._Bits()
+    mppc._put_copy(bits, 4, 10)         # WXYZ, then on into its own output
+    w = (mppc.FLAG_B | mppc.FLAG_C | 1).to_bytes(2, 'big') + bits.done()
+    assert d.decompress(w) == b'WXYZWXYZWX'
+
+
+def test_offsets_that_cannot_be_are_still_refused():
+    for off in (0, mppc.HISTORY, mppc.HISTORY + 100):
+        bits = mppc._Bits()
+        mppc._put_copy(bits, off, 5)
+        w = (mppc.FLAG_A | mppc.FLAG_B | mppc.FLAG_C).to_bytes(2, 'big') + bits.done()
+        try:
+            mppc.Decompressor().decompress(w)
+        except mppc.Error:
+            continue
+        assert False, f'offset {off} was accepted'

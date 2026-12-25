@@ -258,11 +258,14 @@ class Decompressor:
                     if k > 11:
                         raise Error('length too long')
                 length = 3 if k == 0 else (1 << (k + 1)) + get(k + 1)
-                src = pos - offset
-                if offset == 0 or src < 0 or pos + length > HISTORY:
+                if not 0 < offset < HISTORY or pos + length > HISTORY:
                     raise Error('copy outside the history')
+                # The history is a ring: after a move to the front (B, no A)
+                # Windows still points back at what it wrote before the move,
+                # counted from the end of the 8192 bytes (2026-12-25).
+                src = pos - offset
                 for j in range(length):
-                    hist[pos + j] = hist[src + j]
+                    hist[pos + j] = hist[(src + j) % HISTORY]
                 pos += length
         except Error:
             self.expect = None
