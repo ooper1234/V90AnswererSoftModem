@@ -99,7 +99,10 @@ static sm_complexf_t training_get(v22bis_state_t *s)
             (s->tx.constellation_state + phase_steps[3 * (s->tx.training_count & 1)]) & 3;
         if (++s->tx.training_count >= ms_to_symbols(100))
         {
-            if (s->calling_party)
+            /* In the first training the answerer's scrambled ones end the
+               caller's S11. In a retrain nothing would: it is timed there. */
+            if (s->calling_party
+                && s->rx.training == V22BIS_RX_TRAINING_UNSCRAMBLED_ONES_SUSTAINING)
             {
                 s->tx.training_count = 0;
                 s->tx.training = V22BIS_TX_TRAINING_S11;

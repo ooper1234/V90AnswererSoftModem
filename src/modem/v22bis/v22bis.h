@@ -31,7 +31,8 @@ typedef enum {
     V22BIS_RX_TRAINING_SCRAMBLED_ONES_AT_1200,
     V22BIS_RX_TRAINING_SCRAMBLED_ONES_AT_1200_SUSTAINING,
     V22BIS_RX_TRAINING_WAIT_FOR_SCRAMBLED_ONES_AT_2400,
-    V22BIS_RX_TRAINING_PARKED
+    V22BIS_RX_TRAINING_PARKED,
+    V22BIS_RX_TRAINING_WAIT_FOR_S1      /* our own retrain request is out */
 } v22bis_rx_training_t;
 
 typedef enum {
@@ -105,6 +106,13 @@ typedef struct {
         int last_raw_bits;
         uint64_t raw_history;      /* recent raw bits, 2 bits per symbol */
         int raw_hist_count;
+        float data_level;          /* running |z|^2 of 16-way data */
+        int data_off;              /* symbols in a row at the wrong level... */
+        float data_off_power;      /* ...and the sum of their |z|^2 */
+        float data_error;          /* smoothed |z - target|^2, 16-way data */
+        int data_bad;              /* symbols in a row it has been hopeless */
+        int retrain_tries;
+        int retrain_holdoff;       /* symbols before another may be asked for */
     } rx;
 
     /* --- transmit --- */

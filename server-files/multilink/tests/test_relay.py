@@ -43,3 +43,38 @@ def test_the_relay_carries_mppc_both_ways_and_ends_with_pppd():
     t.join(3)
     assert not t.is_alive()
     caller.sendall(b'still open'); assert stream.recv(64) == b'still open'
+
+
+def test_an_upload_does_not_wait_for_a_download_the_line_is_slow_to_take():
+    caller, stream = socket.socketpair()
+    inner, pppd = socket.socketpair()
+    done = threading.Event()
+    t = threading.Thread(target=server.mppc_relay, args=(stream, inner, done, 'test'), daemon=True)
+    t.start()
+    frame = cs.build_frame(0x21, b'\x45' + b'd' * 1000)
+    pppd.settimeout(0.5)
+    sent = 0
+    try:                       # the caller reads nothing: fill everything up
+        while True:
+            pppd.sendall(frame); sent += 1
+    except socket.timeout:
+        pass
+    assert 10 < sent < 2000    # pppd was held back, not buffered without end
+    up = cs.build_frame(0x21, b'\x45upload')
+    begun = time.time()
+    caller.sendall(up)
+    pppd.settimeout(3)
+    d, got = cs.Deframer(), []
+    while not got:
+        got.extend(f for _, f in d.feed(pppd.recv(65536)) if f)
+    assert got[0] == (0x21, b'\x45upload') and time.time() - begun < 1
+    # The download still arrives whole and in order once the line moves.
+    caller.settimeout(1); d, down = cs.Deframer(), []
+    try:
+        while len(down) < sent:
+            down.extend(f for _, f in d.feed(caller.recv(65536)) if f)
+    except socket.timeout:
+        pass
+    assert len(down) >= sent - 1 and all(f == (0x21, b'\x45' + b'd' * 1000) for f in down[:sent - 1])
+    pppd.close(); t.join(3)
+    assert not t.is_alive()

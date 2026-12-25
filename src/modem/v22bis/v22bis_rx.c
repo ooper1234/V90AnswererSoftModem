@@ -147,6 +147,133 @@ static void track_carrier(v22bis_state_t *s, const sm_complexf_t *z,
     s->rx.carrier_phase += (int32_t) (s->rx.carrier_track_p * error);
 }
 
+/* ---- Keeping 2400 b/s data readable ----
+
+   The level is measured once, in training. In 16-way data a later step of
+   some 4 dB, or a loud click the equalizer learns from, leaves every decision
+   wrong and the equalizer learning from wrong decisions: it never came back,
+   and nothing asked for the retrain that would have mended it. */
+
+/* Scrambled 16-way data has a mean |z|^2 of exactly 10, its furthest points
+   at 18; every 4-way point is at 10. */
+#define DATA_POWER          10.0f
+#define DATA_OFF_FOR        64
+#define DATA_OUTLIER        36.0f
+/* Decisions on noise or on the wrong grid err by 0.5 to 0.7; a line that
+   still carries data errs by less than 0.25. */
+#define DATA_ERROR_HOPELESS 0.42f
+#define DATA_HOPELESS_FOR   ms_to_symbols(1000)
+#define S1_WAIT             ms_to_symbols(4000)
+#define RETRAIN_TRIES       3
+#define RETRAIN_HOLDOFF     ms_to_symbols(20000)
+
+static void quality_reset(v22bis_state_t *s)
+{
+    s->rx.data_level = DATA_POWER;
+    s->rx.data_off = 0;
+    s->rx.data_off_power = 0.0f;
+    s->rx.data_error = 0.0f;
+    s->rx.data_bad = 0;
+}
+
+/* Whether to learn from a decision. The points are 2 apart, so one further
+   than 1 from its point is as likely wrong as right: a click, or a level that
+   has just changed. Four-way points are further apart. */
+static bool usable(const v22bis_state_t *s, const sm_complexf_t *z,
+                   const sm_complexf_t *target)
+{
+    float re = z->re - target->re;
+    float im = z->im - target->im;
+
+    /* False for NaN as well. */
+    return re * re + im * im < (s->rx.sixteen_way_decisions ? 1.0f : 6.0f);
+}
+
+/* Watch the level. True while the symbols are at the level the equalizer was
+   trained for, and so fit to learn from; after 64 in a row that are not, the
+   gain ahead of the equalizer is put right: behind it, a louder signal would
+   still have the equalizer learning in steps too big to be stable. Steps of 2 dB or less it follows itself. */
+static bool level_right(v22bis_state_t *s, const sm_complexf_t *z)
+{
+    float power = z->re * z->re + z->im * z->im;
+    float gain;
+    int i;
+
+    if (!(power < 1000.0f))
+        power = 1000.0f;
+    /* Outliers held down, so that one click does not pass for a level. */
+    s->rx.data_level += ((power < DATA_OUTLIER ? power : DATA_OUTLIER)
+                         - s->rx.data_level) / 16.0f;
+    if (s->rx.data_level > 0.6f * DATA_POWER && s->rx.data_level < 1.6f * DATA_POWER)
+    {
+        s->rx.data_off = 0;
+        s->rx.data_off_power = 0.0f;
+        return true;
+    }
+    s->rx.data_off_power += power;
+    if (++s->rx.data_off < DATA_OFF_FOR)
+        return false;
+    gain = s->rx.data_off_power / (DATA_POWER * DATA_OFF_FOR);
+    gain = 1.0f / sqrtf(gain > 0.01f ? gain : 0.01f);
+    s->rx.agc_scaling *= gain;
+    for (i = 0; i < V22BIS_EQUALIZER_LEN; i++)
+    {
+        s->rx.eq_buf[i].re *= gain;
+        s->rx.eq_buf[i].im *= gain;
+    }
+    s->rx.data_level = DATA_POWER;
+    s->rx.data_off = 0;
+    s->rx.data_off_power = 0.0f;
+    return false;
+}
+
+/* Ask the far end for a retrain: S1, then scrambled ones, as V.22bis 6.5 has
+   it. The far end answers with S1 of its own. */
+static void request_retrain(v22bis_state_t *s)
+{
+    s->rx.retrain_tries++;
+    sm_log_message(&s->log, SM_LOG_FLOW,
+                   "+++ Reception lost (error %.2f), requesting retrain, try %d",
+                   s->rx.data_error, s->rx.retrain_tries);
+    s->rx.training = V22BIS_RX_TRAINING_WAIT_FOR_S1;
+    s->rx.training_count = 0;
+    s->rx.pattern_repeats = 0;
+    s->rx.raw_history = 0;
+    s->rx.raw_hist_count = 0;
+    s->rx.sixteen_way_decisions = false;
+    s->rx.carrier_phase_rate = (int32_t) ((s->calling_party
+                                               ? V22BIS_CARRIER_2400
+                                               : V22BIS_CARRIER_1200)
+                                          / (float) SM_SAMPLE_RATE * 4294967296.0f);
+    s->rx.agc_scaling = 0.18f * 3.60f / sqrtf(fmaxf((float) s->rx.rx_power.power, 1.0f));
+    equalizer_reset(s);
+    quality_reset(s);
+    s->tx.training_count = 0;
+    s->tx.training = V22BIS_TX_TRAINING_U0011;
+    report_status(s, V22BIS_STATUS_RETRAIN_OCCURRED);
+}
+
+static void watch_quality(v22bis_state_t *s, const sm_complexf_t *z,
+                          const sm_complexf_t *target)
+{
+    float re = z->re - target->re;
+    float im = z->im - target->im;
+    float error = re * re + im * im;
+
+    if (!(error < 2.0f))
+        error = 2.0f;
+    s->rx.data_error += 0.01f * (error - s->rx.data_error);
+    if (s->rx.data_error > DATA_ERROR_HOPELESS)
+        s->rx.data_bad++;
+    else
+        s->rx.data_bad = 0;
+    if (s->rx.retrain_holdoff > 0)
+        s->rx.retrain_holdoff--;
+    else if (s->rx.data_bad >= DATA_HOPELESS_FOR
+             && s->tx.training == V22BIS_TX_TRAINING_NORMAL_OPERATION)
+        request_retrain(s);
+}
+
 static void decode_baud(v22bis_state_t *s, int nearest)
 {
     int raw_bits;
@@ -199,7 +326,9 @@ static void symbol_sync(v22bis_state_t *s)
             j = V22BIS_EQUALIZER_LEN - 1;
         aa[i] = j;
     }
-    if (s->rx.sixteen_way_decisions)
+    /* The far end is still sending 16-way data when a retrain is asked for. */
+    if (s->rx.sixteen_way_decisions
+        || s->rx.training == V22BIS_RX_TRAINING_WAIT_FOR_S1)
     {
         p = s->rx.eq_buf[aa[2]].re - s->rx.eq_buf[aa[0]].re;
         p *= s->rx.eq_buf[aa[1]].re;
@@ -279,8 +408,13 @@ static void process_half_baud(v22bis_state_t *s, const sm_complexf_t *sample)
     {
     case V22BIS_RX_TRAINING_NORMAL_OPERATION:
         target = &v22bis_constellation[nearest];
-        track_carrier(s, &z, target);
-        tune_equalizer(s, &z, target);
+        /* A click is not a symbol: learn nothing from it, nor from symbols
+           at the wrong level, which are decided wrongly. */
+        if (level_right(s, &z) && usable(s, &z, target))
+        {
+            track_carrier(s, &z, target);
+            tune_equalizer(s, &z, target);
+        }
         raw_bits = phase_steps[((nearest >> 2) - (s->rx.constellation_state >> 2)) & 3];
 
         /* Search for S1 signal requesting a retrain. */
@@ -308,7 +442,61 @@ static void process_half_baud(v22bis_state_t *s, const sm_complexf_t *sample)
             s->rx.pattern_repeats = 0;
         }
         decode_baud(s, nearest);
+        if (s->rx.sixteen_way_decisions
+            && s->rx.training == V22BIS_RX_TRAINING_NORMAL_OPERATION)
+            watch_quality(s, &z, target);
         break;
+
+    case V22BIS_RX_TRAINING_WAIT_FOR_S1:
+    {
+        /* The far end's S1, by the same count as in the first training: the
+           dibit differences alternate, whatever the level and phase are, and
+           with the few Hz that carriers differ by. */
+        int k;
+        int alt = 0;
+
+        target = &v22bis_constellation[nearest];
+        raw_bits = phase_steps[((nearest >> 2) - (s->rx.constellation_state >> 2)) & 3];
+        s->rx.constellation_state = nearest;
+        s->rx.raw_history = (s->rx.raw_history << 2) | (uint64_t) raw_bits;
+        if (s->rx.raw_hist_count < 32)
+            s->rx.raw_hist_count++;
+        for (k = 0; k < s->rx.raw_hist_count - 1; k++)
+        {
+            int a = (int) ((s->rx.raw_history >> (2 * k)) & 3u);
+            int b = (int) ((s->rx.raw_history >> (2 * (k + 1))) & 3u);
+            if ((a ^ b) == 3 && (a == 0 || a == 3))
+                alt++;
+        }
+        if (alt >= 23)
+            s->rx.pattern_repeats = 1;           /* in S1: wait for its end */
+        else if (s->rx.pattern_repeats)
+        {
+            sm_log_message(&s->log, SM_LOG_FLOW, "+++ Retrain answered with S1");
+            s->rx.pattern_repeats = 0;
+            s->rx.raw_hist_count = 0;
+            s->rx.training_count = 0;
+            s->rx.training = V22BIS_RX_TRAINING_SCRAMBLED_ONES_AT_1200;
+            break;
+        }
+        if (++s->rx.training_count >= S1_WAIT)
+        {
+            if (s->rx.retrain_tries < RETRAIN_TRIES)
+            {
+                request_retrain(s);
+                break;
+            }
+            /* It will not answer. Read what comes as well as can be. */
+            sm_log_message(&s->log, SM_LOG_FLOW, "+++ No answer to the retrain requests");
+            s->rx.sixteen_way_decisions = true;
+            s->rx.training = V22BIS_RX_TRAINING_NORMAL_OPERATION;
+            s->rx.training_count = 0;
+            s->rx.pattern_repeats = 0;
+            s->rx.retrain_tries = 0;
+            s->rx.retrain_holdoff = RETRAIN_HOLDOFF;
+        }
+        break;
+    }
 
     case V22BIS_RX_TRAINING_SYMBOL_ACQUISITION:
         target = &z;
@@ -510,6 +698,7 @@ static void process_half_baud(v22bis_state_t *s, const sm_complexf_t *sample)
         if (++s->rx.training_count >= ms_to_symbols(700))
         {
             sm_log_message(&s->log, SM_LOG_FLOW, "+++ Rx normal operation (2400, no run of ones seen)");
+            quality_reset(s);
             s->rx.training = V22BIS_RX_TRAINING_NORMAL_OPERATION;
             s->rx.pattern_repeats = 0;
             break;
@@ -519,6 +708,8 @@ static void process_half_baud(v22bis_state_t *s, const sm_complexf_t *sample)
             if (++s->rx.pattern_repeats >= 9)
             {
                 sm_log_message(&s->log, SM_LOG_FLOW, "+++ Rx normal operation (2400)");
+                quality_reset(s);
+                s->rx.retrain_tries = 0;
                 s->rx.training = V22BIS_RX_TRAINING_NORMAL_OPERATION;
             }
         }
@@ -733,6 +924,9 @@ void v22bis_rx_restart(v22bis_state_t *s)
     s->rx.last_raw_bits = 0;
     s->rx.raw_history = 0;
     s->rx.raw_hist_count = 0;
+    quality_reset(s);
+    s->rx.retrain_tries = 0;
+    s->rx.retrain_holdoff = 0;
     s->rx.gardner_integrate = 0;
     s->rx.gardner_step = 256;
     s->rx.baud_phase = 0;

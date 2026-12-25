@@ -96,6 +96,8 @@ target_link_libraries(v22bs_helpers softmodem ${MATH_LIB})
 # V.22bis loopback test (modem vs modem in-process)
 add_executable(v22bis_loopback tests/v22bis_loopback.c)
 target_link_libraries(v22bis_loopback softmodem ${MATH_LIB})
+add_executable(v22bis_line_faults tests/v22bis_line_faults.c)
+target_link_libraries(v22bis_line_faults softmodem ${MATH_LIB})
 
 add_executable(replay_pcm tools/replay_pcm.c)
 target_link_libraries(replay_pcm softmodem ${MATH_LIB})

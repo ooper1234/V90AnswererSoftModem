@@ -1458,6 +1458,9 @@ int sm_call_run(sm_call_t *c, int socket_fd)
         if (kind == SM_AS_KIND_AUDIO)
         {
             sm_log_message(&c->log, SM_LOG_FLOW, "audio before UUID, starting anyway");
+            /* The same limit as in the call loop below: txbuf holds no more. */
+            if (plen > sizeof(c->txbuf))
+                plen = sizeof(c->txbuf);
             process_audio(c, (const int16_t *) payload, (int) plen / 2);
             break;
         }

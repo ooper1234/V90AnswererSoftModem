@@ -130,15 +130,48 @@ def mppc_relay(stream, inner, done, tag):
     may start another pppd on it."""
     import select as _select
     shim = ccp_shim.Shim(log=lambda m: print(f'{m} ({tag})', flush=True))
-    lock = threading.Lock()
+    # The shim numbers what it compresses, so the caller must get its frames in
+    # the order they were made: they are queued under the lock and sent by one
+    # thread without it. Sending under the lock held uploads up for as long as
+    # a busy download took to go out, seconds on a phone line.
+    lock = threading.Condition()
+    waiting = []
+    ended = [False]          # nothing more will be queued, or can be sent
 
-    def to_caller(data):
+    def to_caller(data):     # with the lock held
         if data:
-            stream.sendall(data)
+            waiting.append(data)
+            lock.notify_all()
+
+    def send_to_caller():
+        try:
+            while True:
+                with lock:
+                    while not waiting and not ended[0]:
+                        lock.wait()
+                    if not waiting:
+                        return
+                    count = len(waiting)
+                    data = b''.join(waiting)
+                stream.sendall(data)
+                with lock:
+                    del waiting[:count]
+                    lock.notify_all()
+        except OSError:
+            with lock:
+                ended[0] = True
+                waiting.clear()
+                lock.notify_all()
 
     def from_pppd():
         try:
             while True:
+                # One read at a time, so pppd still feels the line's speed.
+                with lock:
+                    while waiting and not ended[0]:
+                        lock.wait()
+                    if ended[0]:
+                        break
                 data = inner.recv(16384)
                 if not data:
                     break
@@ -146,8 +179,14 @@ def mppc_relay(stream, inner, done, tag):
                     to_caller(shim.from_pppd(data))
         except OSError:
             pass
+        with lock:
+            ended[0] = True      # what is queued still goes out
+            lock.notify_all()
+        sender.join()
         done.set()
 
+    sender = threading.Thread(target=send_to_caller, daemon=True)
+    sender.start()
     reader = threading.Thread(target=from_pppd, daemon=True)
     reader.start()
     try:

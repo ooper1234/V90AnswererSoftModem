@@ -643,6 +643,10 @@ impl Xid {
     /// it 256 (2026-11-25).
     pub fn resolve(&self, other: &Self) -> Self {
         let limits = self.answer_limits(other);
+        let v42bis = v42bis::Params {
+            n2: lower(self.codewords, other.codewords, v42bis::DEFAULT_N2),
+            n7: lower(self.max_string, other.max_string, v42bis::DEFAULT_N7),
+        };
         Self {
             n401_transmit: Some(limits.n401_transmit),
             n401_receive: Some(limits.n401_receive),
@@ -654,11 +658,16 @@ impl Xid {
             test_frame: self.test_frame && other.test_frame,
             srej_multiple: self.srej_multiple && other.srej_multiple,
             compression: match (self.compression, other.compression) {
+                // V.42bis 5.1: P1 below 512 or P2 outside 6 to 250 is a
+                // procedural error. No dictionary can be built from it, so
+                // the connection goes on without V.42bis, and an answer made
+                // from this says so.
+                (Some(_), Some(_)) if v42bis.validate().is_err() => Some(Compression::Neither),
                 (Some(a), Some(b)) => Some(a.intersect(b)),
                 _ => None,
             },
-            codewords: lower(self.codewords, other.codewords, v42bis::DEFAULT_N2),
-            max_string: lower(self.max_string, other.max_string, v42bis::DEFAULT_N7),
+            codewords: Some(v42bis.n2),
+            max_string: Some(v42bis.n7),
             // V.44's two directions are settled crosswise rather than by
             // taking the lower of matching fields, so it has its own.
             v44: self.v44_params(other),
@@ -711,10 +720,11 @@ impl Xid {
         if compression == Compression::Neither {
             return None;
         }
-        Some(v42bis::Params {
+        let params = v42bis::Params {
             n2: self.codewords.unwrap_or(v42bis::DEFAULT_N2),
             n7: self.max_string.unwrap_or(v42bis::DEFAULT_N7),
-        })
+        };
+        params.validate().is_ok().then_some(params)
     }
 }
 
@@ -744,8 +754,8 @@ pub struct Limits {
 ///
 /// Nothing went wrong while every value proposed here was already the default.
 /// It would have gone wrong the moment one of them was not.
-fn lower<T: Ord + Copy>(a: Option<T>, b: Option<T>, default: T) -> Option<T> {
-    Some(a.unwrap_or(default).min(b.unwrap_or(default)))
+fn lower<T: Ord + Copy>(a: Option<T>, b: Option<T>, default: T) -> T {
+    a.unwrap_or(default).min(b.unwrap_or(default))
 }
 
 /// A parameter value carried in one or two octets, "the first octet
@@ -1584,5 +1594,20 @@ mod v44_negotiation {
             .position(|w| w == [user_pi::CAPABILITY, 1, CAPABILITY_MODEM])
             .expect("no capability parameter");
         let _ = at;
+    }
+
+    /// A caller's P1 below 512 used to reach the dictionary, which indexed
+    /// past its end and took the call down.
+    #[test]
+    fn a_dictionary_too_small_to_build_turns_v42bis_off() {
+        let ours = Xid::proposal(Compression::Both);
+        for (codewords, max_string) in [(0, 6), (100, 32), (259, 32), (511, 32), (1024, 0), (1024, 5)] {
+            let theirs = Xid { codewords: Some(codewords), max_string: Some(max_string), ..ours };
+            let agreed = ours.resolve(&Xid { v44: None, ..theirs });
+            assert!(agreed.v42bis_params().is_none(), "P1 {codewords}, P2 {max_string} accepted");
+            assert_eq!(ours.answering(&agreed).compression, Some(Compression::Neither));
+        }
+        let least = Xid { codewords: Some(512), max_string: Some(6), v44: None, ..ours };
+        assert!(ours.resolve(&least).v42bis_params().is_some());
     }
 }

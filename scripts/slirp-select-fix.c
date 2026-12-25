@@ -32,6 +32,7 @@ int select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *t)
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,4 +106,30 @@ struct hostent *gethostbyname(const char *name)
     he.h_length = sizeof addr;
     he.h_addr_list = list;
     return &he;
+}
+
+/* SLiRP answers telnet on its control address (10.0.2.0), where a caller could
+ * have it run any program on this machine as the answerer's own user ("add
+ * exec", "shell"). Carrying a call needs none of that: refuse every way it
+ * has of starting a program. ppp-slirp.py also locks the prompt itself.
+ */
+#include <sys/types.h>
+pid_t fork(void)
+{
+    errno = EPERM;
+    return -1;
+}
+int execvp(const char *file, char *const argv[])
+{
+    (void) file;
+    (void) argv;
+    errno = EPERM;
+    return -1;
+}
+int execlp(const char *file, const char *arg, ...)
+{
+    (void) file;
+    (void) arg;
+    errno = EPERM;
+    return -1;
 }

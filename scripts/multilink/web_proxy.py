@@ -1,5 +1,6 @@
 """Loopback-only HTTP/CONNECT proxy reachable through SLiRP's 10.0.2.2."""
 import http.server
+import ipaddress
 import json
 import os
 import pathlib
@@ -8,22 +9,44 @@ import socket
 import struct
 import urllib.parse
 
+def public_addresses(host, port, family=socket.AF_UNSPEC):
+    """The host's addresses on the public internet, looked up once: callers
+    connect to what was checked, not to a name that may answer differently
+    the next time. This machine, its network and the cloud's own service
+    addresses (169.254.169.254) are not websites."""
+    found = []
+    for kind, _, _, _, address in socket.getaddrinfo(host, port, family, socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(address[0].split('%')[0])
+        ip = getattr(ip, 'ipv4_mapped', None) or getattr(ip, 'sixtofour', None) or ip
+        if ip.is_global and not ip.is_multicast:
+            found.append(address[0])
+    if not found:
+        raise ValueError('That address is not on the public internet')
+    return found
+
 def connect_wifi(host, port):
     if port not in (80, 443):
         raise ValueError('Only website ports 80 and 443 are allowed')
     if os.environ.get('V90_UPLINK', 'wifi') == 'vpngate':
         # The VPN namespace owns the default route and the egress kill switch.
         # Going through the Wi-Fi relay here bypasses that default entirely.
-        stream = socket.create_connection((host, port), 15)
-        stream.settimeout(None)
-        return stream
+        error = None
+        for address in public_addresses(host, port):
+            try:
+                stream = socket.create_connection((address, port), 15)
+            except OSError as caught:
+                error = caught
+                continue
+            stream.settimeout(None)
+            return stream
+        raise error
     config = json.loads(pathlib.Path('/opt/v90/wifi/wifi-uplink.json').read_text())
     error = None
-    for _, _, _, _, address in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+    for address in public_addresses(host, port, socket.AF_INET):
         stream = socket.create_connection((config['relay_ip'], 9081), 15)
         try:
             stream.settimeout(20)
-            stream.sendall(b'V90W' + bytes.fromhex(config['token']) + socket.inet_aton(address[0]) + struct.pack('!H', port))
+            stream.sendall(b'V90W' + bytes.fromhex(config['token']) + socket.inet_aton(address) + struct.pack('!H', port))
             if stream.recv(1) != b'\x00':
                 raise OSError('Wi-Fi relay could not connect')
             stream.settimeout(None)

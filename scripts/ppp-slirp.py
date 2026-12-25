@@ -12,6 +12,7 @@ is refused, as there would be nothing to check a login against.
 """
 import os
 from pathlib import Path
+import secrets as random_secrets
 import sys
 
 user = os.environ.get("PPP_USER", "")
@@ -23,7 +24,10 @@ if not fix.is_file():
     raise SystemExit("Build scripts/slirp-select-fix.so before starting SLiRP")
 os.environ["LD_PRELOAD"] = str(fix)
 
-args = ["slirp", "-P", "-b", "115200", "dns 1.1.1.1"]
+# SLiRP's own control prompt (telnet 10.0.2.0) is no business of a caller's:
+# a password nobody is told. slirp-select-fix.so refuses to start programs too.
+args = ["slirp", "-P", "-b", "115200", "dns 1.1.1.1",
+        "password " + random_secrets.token_hex(16)]
 if want_login:
     if not user or not password:
         raise SystemExit("A PPP login needs both PPP_USER and PPP_PASSWORD")
