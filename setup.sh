@@ -1069,47 +1069,6 @@ apply_autoupdate() {
     if [ "$on" = y ]; then good "Automatic updates are on (every night, between 4 and 6). $CMD autoupdate off stops them."; fi
 }
 
-# The commit this copy is, if it is unchanged: a git checkout knows, and a
-# download has it in deploy/VERSION. Fails for a copy with edits of its own.
-source_version() {
-    local v
-    if [ -e "$ROOT/.git" ]; then
-        git -C "$ROOT" diff --quiet HEAD 2>/dev/null || return 1
-        v=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null) || return 1
-    else v=$(cat "$DEPLOY/VERSION" 2>/dev/null) || return 1; fi
-    [[ $v =~ ^[0-9a-f]{40}$ ]] || return 1
-    printf '%s\n' "$v"
-}
-
-# The images: the ready-made ones for exactly this version from GitHub
-# Packages, and whatever is not there is built here. V90_BUILD=1 builds all.
-PACKAGES=ghcr.io/ooper1234/v90modem
-get_images() {
-    local part from v need=() parts=(asterisk)
-    [ "$MODEM" != y ] || parts+=(answerer)
-    [ "$FAX" != y ] || parts+=(faxd)
-    v=$(source_version) || v=
-    case $(uname -m) in x86_64|amd64) ;; *) v= ;; esac    # the only kind published
-    if [ -z "$v" ] || [ "${V90_BUILD:-}" = 1 ]; then need=("${parts[@]}")
-    else
-        for part in "${parts[@]}"; do
-            from=$PACKAGES-$part:$v
-            info "Downloading the ready-made $part..."
-            if "${DOCKER[@]}" pull "$from" 2>/dev/null && "${DOCKER[@]}" tag "$from" "v90modem-$part"; then
-                "${DOCKER[@]}" rmi "$from" >/dev/null 2>&1 || true    # only the extra name
-            else
-                info "There is none for this version, so it is built here."
-                need+=("$part")
-            fi
-        done
-    fi
-    [ ${#need[@]} -gt 0 ] || return 0
-    check_disk
-    info "Building here downloads and compiles a lot, so the first time takes a while"
-    info "(longer on a slow machine or connection). Lots of text scrolling by is normal."
-    compose build "${need[@]}"
-}
-
 calls_now() {
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "core show channels count" 2>/dev/null | awk '/active call/ {print $1; exit}'
 }
@@ -1166,6 +1125,7 @@ cmd_update() {
     fi
     bold "Updating from ${old:0:9} to ${new:0:9}"
     git -C "$ROOT" log --format='  - %s' -n 20 "$old..$new" | cat
+    [ "$auto" = y ] || check_disk
     # The running version is kept as :previous; the one before that goes.
     for i in "${IMAGES[@]}"; do
         local before; before=$("${DOCKER[@]}" image inspect -f '{{.Id}}' "$i:previous" 2>/dev/null || true)
@@ -1181,7 +1141,7 @@ finish_update() {
     local old=$1 auto=$2 i restart=n
     find_docker; load_settings; derive_ports
     write_configs
-    if get_images; then
+    if compose build; then
         # Not in the middle of anyone's call: wait for up to 3 hours.
         for i in $(seq 1 360); do
             [ "$(calls_now || true)" = "" ] || [ "$(calls_now || true)" = 0 ] && break
@@ -1266,9 +1226,14 @@ cmd_setup() {
     [ "$MODEM" = y ] || off+=(pacer answerer)
     [ "$FAX" = y ] || off+=(faxd)
     if [ ${#off[@]} -gt 0 ]; then COMPOSE_PROFILES=modem,fax compose rm -sf "${off[@]}" >/dev/null 2>&1 || true; fi
-    echo; bold "Getting the server's programs"
+    echo; bold "Building the server"
+    info "The first build downloads and compiles a lot, so it takes a while (longer on"
+    info "a slow machine or connection). Lots of text scrolling by is normal. Later"
+    info "builds are much quicker."
+    check_disk
+    echo
     STAGE="building"
-    get_images || die "The build failed. The messages just above say why (most often: no internet
+    compose build || die "The build failed. The messages just above say why (most often: no internet
        connection, or a full disk). Your answers are saved: fix that, run $CMD
        again and choose a."
     echo; bold "Starting the server"
