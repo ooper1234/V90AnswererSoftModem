@@ -62,7 +62,6 @@ pub const BM_FAILED: c_int = 2; /* terminal; bm_failure says why */
 pub const BM_AGREED_V22: c_int = 3; /* V.8 chose V.22bis: caller takes over */
 pub const BM_AGREED_OTHER: c_int = 4; /* no V.8: caller takes over */
 pub const BM_RETRAINING: c_int = 5; /* back from data mode for a retrain */
-pub const BM_FAX_CALL: c_int = 6; /* a calling fax's CM, left unanswered: hand the call to the fax answerer */
 
 const ENGINE_FS: f64 = 16_000.0;
 
@@ -3323,11 +3322,6 @@ fn v8_modem(v8role: v8line::Role, answer: bool, want_v34: bool, want_v90: bool) 
         if want_v90 && answer && x2_enabled() {
             v8m = v8m.offering_x2();
         }
-        // V90_FAX_HANDOFF=1: a calling fax's CM (Super G3) gets no JM; the
-        // daemon hands the call to the fax answerer, which answers it with V.34.
-        if answer && std::env::var("V90_FAX_HANDOFF").as_deref() == Ok("1") {
-            v8m = v8m.setting_fax_aside(true);
-        }
         // V92_QC_ANSWER=0 keeps V.92 phase 2 but answers no QC1a/QC2a: the
         // analogue modem then starts in full and chooses its upstream afresh
         // (V.92 9.3), rather than from what it stored on its last call.
@@ -3886,10 +3880,6 @@ fn start_error_control(&mut self) {
                 let sample=prof!("v8", m.step(raw_in));
                 let out=sample*if m.pcm_output() {1.0} else {0.3};
                 let status = m.status();
-                if m.fax_called() && self.status != BM_FAX_CALL {
-                    self.status = BM_FAX_CALL;
-                    eprintln!("BinModem: a fax's call menu, left for the fax answerer");
-                }
                 let digital = m.pcm_role() == Some(PcmRole::Digital);
                 let lapm = m.lapm();
                 if matches!(status,v8line::Status::Agreed(_)) && !digital {

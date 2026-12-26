@@ -1,7 +1,7 @@
 // setup.exe: the V.90 modem server's installer for Windows.
 //
-// The server is Linux containers (Asterisk, the pacer, the modem and fax
-// answerers) on host networking, and setup.sh is what configures and starts
+// The server is Linux containers (Asterisk, the pacer and the modem
+// answerer) on host networking, and setup.sh is what configures and starts
 // them. On Windows that means Docker Desktop, with host networking turned on,
 // and setup.sh run inside a small Linux helper container that drives Docker
 // Desktop's engine. This program:
@@ -44,6 +44,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -200,8 +201,24 @@ func run(dir, branch string, noUpdate bool, args []string) error {
 		}
 		info("Using " + dir)
 	default:
+		toModem := false
+		if faxOnly(dir) {
+			warn("The server in " + dir + " was set up for faxes only. Newer versions")
+			warn("answer modems only; the fax server is now a project of its own:")
+			warn("  https://github.com/ooper1234/FaxSoftModemServer")
+			if !askYes("Turn this one into a modem server instead?", false) {
+				info("Nothing was changed; it goes on receiving faxes as it is.")
+				return nil
+			}
+			toModem = true
+		}
 		if err := fetchCode(dir, branch); err != nil {
 			return err
+		}
+		if toModem && !dryRun {
+			if err := faxToModem(dir); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -366,6 +383,27 @@ func hostNetworkingWorks() (bool, error) {
 }
 
 // --- the code ----------------------------------------------------------------
+
+// Set up for faxes only, by a version that still had them? Asked before the
+// code it runs on is replaced.
+var faxOnlyLine = regexp.MustCompile(`(?m)^LINE_MODE=fax\r?$`)
+
+func settingsFile(dir string) string {
+	return filepath.Join(dir, "deploy", "generated", "settings.env")
+}
+
+func faxOnly(dir string) bool {
+	b, err := os.ReadFile(settingsFile(dir))
+	return err == nil && faxOnlyLine.Match(b)
+}
+
+func faxToModem(dir string) error {
+	b, err := os.ReadFile(settingsFile(dir))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(settingsFile(dir), faxOnlyLine.ReplaceAll(b, []byte("LINE_MODE=modem")), 0o600)
+}
 
 func fetchCode(dir, branch string) error {
 	if fi, err := os.Stat(filepath.Join(dir, ".git")); err == nil && fi.IsDir() {

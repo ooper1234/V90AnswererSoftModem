@@ -82,3 +82,27 @@ func TestVirtualAdaptersAreSkipped(t *testing.T) {
 		}
 	}
 }
+
+func TestFaxOnlyServerIsSeenAndTurned(t *testing.T) {
+	dir := t.TempDir()
+	if faxOnly(dir) {
+		t.Fatal("a new folder is no fax server")
+	}
+	os.MkdirAll(filepath.Dir(settingsFile(dir)), 0o755)
+	for _, mode := range []string{"both", "modem"} {
+		os.WriteFile(settingsFile(dir), []byte("SIP_PORT=5060\nLINE_MODE="+mode+"\n"), 0o600)
+		if faxOnly(dir) {
+			t.Fatalf("%s taken for faxes only", mode)
+		}
+	}
+	os.WriteFile(settingsFile(dir), []byte("SIP_PORT=5060\nLINE_MODE=fax\nFAX=y\n"), 0o600)
+	if !faxOnly(dir) {
+		t.Fatal("fax server not seen")
+	}
+	if err := faxToModem(dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(settingsFile(dir)); string(b) != "SIP_PORT=5060\nLINE_MODE=modem\nFAX=y\n" {
+		t.Fatalf("settings now %q", b)
+	}
+}

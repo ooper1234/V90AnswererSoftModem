@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # All-in-one setup for the V.90 modem server: Asterisk (with the patched
-# AudioSocket), the audio pacer, the modem answerer and (optionally) a fax
-# answerer on the same number, in Docker. Run "./setup.sh help" for the
+# AudioSocket), the audio pacer and the modem answerer, in Docker. Run "./setup.sh help" for the
 # commands. Answers are saved in deploy/generated/settings.env (readable only
 # by you), so running it again offers them as defaults.
 
@@ -198,7 +197,7 @@ port_busy() { # proto port
 
 # The ports that follow from the three that are asked.
 derive_ports() {
-    RTP_END=$((RTP_START + 99)); ANSWERER_PORT=$((PACER_PORT + 1)); FAX_PORT=$((PACER_PORT + 2))
+    RTP_END=$((RTP_START + 99)); ANSWERER_PORT=$((PACER_PORT + 1))
 }
 
 # Why the chosen ports cannot be used, or nothing if they can.
@@ -210,11 +209,8 @@ ports_problem() {
     [ "$RTP_START" -le 65436 ] || { echo "The RTP ports must start at 65436 or lower (100 are used)."; return; }
     derive_ports
     port_busy udp "$SIP_PORT" && { echo "UDP port $SIP_PORT is already in use (another SIP server or phone app?)."; return; }
-    if [ "$MODEM" = y ]; then
-        port_busy tcp "$PACER_PORT" && { echo "TCP port $PACER_PORT is already in use."; return; }
-        port_busy tcp "$ANSWERER_PORT" && { echo "TCP port $ANSWERER_PORT is already in use."; return; }
-    fi
-    if [ "$FAX" = y ]; then port_busy tcp "$FAX_PORT" && { echo "TCP port $FAX_PORT is already in use."; return; }; fi
+    port_busy tcp "$PACER_PORT" && { echo "TCP port $PACER_PORT is already in use."; return; }
+    port_busy tcp "$ANSWERER_PORT" && { echo "TCP port $ANSWERER_PORT is already in use."; return; }
     return 0
 }
 
@@ -267,21 +263,34 @@ check_disk() {
 }
 
 compose() {
-    # A stack.env from before the line modes has no profiles: it was a modem stack.
-    if [ -z "${COMPOSE_PROFILES+x}" ] && ! grep -q '^COMPOSE_PROFILES=' "$GEN/stack.env" 2>/dev/null; then
-        COMPOSE_PROFILES=modem "${COMPOSE[@]}" -f "$DEPLOY/compose.yaml" --env-file "$GEN/stack.env" "$@"
-    else
-        "${COMPOSE[@]}" -f "$DEPLOY/compose.yaml" --env-file "$GEN/stack.env" "$@"
-    fi
+    "${COMPOSE[@]}" -f "$DEPLOY/compose.yaml" --env-file "$GEN/stack.env" "$@"
 }
 
-# LINE_MODE (both, fax or modem) -> MODEM and FAX, y or n.
-line_flags() {
-    case ${LINE_MODE:-both} in
-        both) MODEM=y; FAX=y ;;
-        fax) MODEM=n; FAX=y ;;
-        *) MODEM=y; FAX=n ;;
-    esac
+# Faxes were part of this server once (on the modem's number, or alone).
+# They have a project of their own now, as a modem's tones and a fax's are too
+# alike to share a number.
+FAX_URL=https://github.com/ooper1234/FaxSoftModemServer
+was_fax_only() { [ "${LINE_MODE:-}" = fax ]; }
+# The last version that answered faxes: an older installer may have put this
+# one over it. Goes back to it where git can do that without losing anything.
+LAST_FAX=d2fb2c087
+keep_fax_only() {
+    if git -C "$ROOT" merge-base --is-ancestor HEAD "origin/$BRANCH" 2>/dev/null \
+        && git -C "$ROOT" merge-base --is-ancestor "$LAST_FAX" HEAD 2>/dev/null \
+        && git -C "$ROOT" diff --quiet HEAD && git -C "$ROOT" reset --quiet --keep "$LAST_FAX"; then
+        info "It goes on receiving faxes, on the last version that could (${LAST_FAX:0:7})."
+    else
+        info "The fax server goes on running, but this version cannot control it. The last"
+        info "one that could: https://github.com/ooper1234/V90AnswererSoftModem/archive/$LAST_FAX.zip"
+        info "(unpack it over $ROOT; your settings and faxes stay)."
+    fi
+}
+drop_faxd() {
+    if "${DOCKER[@]}" container inspect v90modem-faxd >/dev/null 2>&1; then
+        "${DOCKER[@]}" rm -f v90modem-faxd >/dev/null 2>&1 || true
+        warn "Faxes are no longer answered here: that is now $FAX_URL"
+        info "(it needs a phone number of its own). The faxes you have stay in $DEPLOY/fax/."
+    fi
 }
 
 # SERVICE (both, bbs or ppp) -> BBS and PPP, y or n.
@@ -315,9 +324,9 @@ questions() {
 
     section "A local ATA line"
     info "An ATA (\"analog telephone adapter\", such as a Linksys PAP2) is a small box"
-    info "with a phone socket. Plug a real modem or fax machine into it, and it can dial"
-    info "this server over your home network, with no phone company involved."
-    hint "No ATA? Answer n. Callers can still reach you through a SIP provider (step 4)."
+    info "with a phone socket. Plug a real modem into it, and it can dial this"
+    info "server over your home network, with no phone company involved."
+    hint "No ATA? Answer n. Callers can still reach you through a SIP provider (step 3)."
     ask_yes USE_ATA "Do you want a local ATA line?" "${USE_ATA:-y}"
     if [ "$USE_ATA" = y ]; then
         echo
@@ -328,7 +337,7 @@ questions() {
         ATA_PASS_MADE=n
         [ -z "${ATA_PASS:-}" ] && ATA_PASS_MADE=y
         ask_secret ATA_PASS "SIP password for the ATA"
-        ask_check MODEM_NUMBER "Number the modem or fax machine dials" "${MODEM_NUMBER:-5551000}" '^[0-9]{1,20}$' \
+        ask_check MODEM_NUMBER "Number the modem dials" "${MODEM_NUMBER:-5551000}" '^[0-9]{1,20}$' \
             "The number must be digits only."
     fi
 
@@ -348,23 +357,6 @@ questions() {
     [ "$USE_ATA" = y ] && net_q="Your local network (only devices on it may log in as the ATA)"
     ask_check LAN_NET "$net_q" "${LAN_NET:-${lan_net:-192.168.1.0/24}}" "$CIDR" \
         "Type a network with its size, such as 192.168.1.0/24."
-
-    echo; section "What answers the calls"
-    info "a) Modems and faxes on one number (recommended). Every call is answered as a"
-    info "   modem; a fax machine is recognised by its tones and handed to the fax"
-    info "   answerer automatically."
-    info "b) Faxes only: every call is treated as a fax."
-    info "c) Modems only."
-    local mode_def=a m
-    case ${LINE_MODE:-} in
-        fax) mode_def=b ;;
-        modem) mode_def=c ;;
-        both) mode_def=a ;;
-        *) [ "${FAX:-y}" = n ] && mode_def=c ;;   # settings from before the line modes
-    esac
-    ask_choice m "Answer with a, b or c" "$mode_def" a b c
-    case $m in a) LINE_MODE=both ;; b) LINE_MODE=fax ;; c) LINE_MODE=modem ;; esac
-    line_flags
 
     echo; section "A phone number from a SIP provider"
     info "A SIP provider is a company that sells phone numbers that ring over the"
@@ -460,7 +452,7 @@ questions() {
     info "The server uses these network ports (numbered doors on this machine):"
     printf '    %-18s %s\n' "$SIP_PORT (UDP)" "where calls arrive (SIP)" \
         "$RTP_START-$RTP_END (UDP)" "the calls' sound" \
-        "$PACER_PORT-$FAX_PORT (TCP)" "inside this machine only, between its parts"
+        "$PACER_PORT-$ANSWERER_PORT (TCP)" "inside this machine only, between its parts"
     hint "Change them only if another program already uses one; you will be told if so."
     local problem keep
     problem=$(ports_problem || true)
@@ -473,67 +465,61 @@ questions() {
     while [ "$keep" = n ]; do
         ask_check SIP_PORT "SIP port (UDP)" "$SIP_PORT" '^[0-9]+$' "Type a port number."
         ask_check RTP_START "First call audio port (UDP; 100 are used)" "$RTP_START" '^[0-9]+$' "Type a port number."
-        ask_check PACER_PORT "First internal port (TCP; 3 are used)" "$PACER_PORT" '^[0-9]+$' "Type a port number."
+        ask_check PACER_PORT "First internal port (TCP; 2 are used)" "$PACER_PORT" '^[0-9]+$' "Type a port number."
         problem=$(ports_problem || true)
         if [ -z "$problem" ]; then keep=y; else warn "$problem"; fi
     done
     derive_ports
 
-    if [ "$MODEM" = y ]; then
-        echo; section "Modem modes"
-        info "The everyday modes (V.90 56k, V.34 33.6k, V.32bis, V.22bis, V.23, Bell 103,"
-        info "V.21 and HST) are always on. These extras can be switched on or off:"
-        X2=${X2:-y}; K56=${K56:-n}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
-        modes_list
-        if [ "$X2$K56$PCM_UP$QC$V8BIS" = ynyyn ]; then hint "These are the recommended settings."; fi
-        ask_yes keep "Keep these?" y
-        if [ "$keep" = n ]; then
-            echo
-            info "x2 is U.S. Robotics' own 56k, from before V.90 (it needs the call to stay"
-            info "u-law all the way, as an ATA at home does)."
-            ask_yes X2 "Answer x2 callers?" "$X2"
-            info "K56flex is the other early 56k, used by Rockwell and Lucent modems."
-            info "Only one of x2 and K56flex can be on."
-            ask_yes K56 "Answer K56flex callers? (experimental)" "$K56"
-            pick_one_56k
-            info "V.92 PCM upstream lets V.92 modems upload faster than 33.6k."
-            ask_yes PCM_UP "Turn on V.92 PCM upstream? (experimental)" "$PCM_UP"
-            info "V.92 Quick Connect makes a modem's second and later calls connect faster."
-            ask_yes QC "Turn on V.92 Quick Connect?" "$QC"
-            info "V.8bis is another way for modems to start a call. Callers connect without it;"
-            info "turning it on is experimental and has not been tested on live calls."
-            ask_yes V8BIS "Turn on V.8bis answering? (experimental)" "$V8BIS"
-        else
-            pick_one_56k
-        fi
+    echo; section "Modem modes"
+    info "The everyday modes (V.90 56k, V.34 33.6k, V.32bis, V.22bis, V.23, Bell 103,"
+    info "V.21 and HST) are always on. These extras can be switched on or off:"
+    X2=${X2:-y}; K56=${K56:-n}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
+    modes_list
+    if [ "$X2$K56$PCM_UP$QC$V8BIS" = ynyyn ]; then hint "These are the recommended settings."; fi
+    ask_yes keep "Keep these?" y
+    if [ "$keep" = n ]; then
+        echo
+        info "x2 is U.S. Robotics' own 56k, from before V.90 (it needs the call to stay"
+        info "u-law all the way, as an ATA at home does)."
+        ask_yes X2 "Answer x2 callers?" "$X2"
+        info "K56flex is the other early 56k, used by Rockwell and Lucent modems."
+        info "Only one of x2 and K56flex can be on."
+        ask_yes K56 "Answer K56flex callers? (experimental)" "$K56"
+        pick_one_56k
+        info "V.92 PCM upstream lets V.92 modems upload faster than 33.6k."
+        ask_yes PCM_UP "Turn on V.92 PCM upstream? (experimental)" "$PCM_UP"
+        info "V.92 Quick Connect makes a modem's second and later calls connect faster."
+        ask_yes QC "Turn on V.92 Quick Connect?" "$QC"
+        info "V.8bis is another way for modems to start a call. Callers connect without it;"
+        info "turning it on is experimental and has not been tested on live calls."
+        ask_yes V8BIS "Turn on V.8bis answering? (experimental)" "$V8BIS"
     else
-        X2=${X2:-y}; K56=${K56:-n}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
+        pick_one_56k
     fi
 
-    if [ "$MODEM" = y ]; then
-        echo; section "What modem callers get"
-        warn "There is no ready-made BBS in here. If you want one, you have to write it"
-        warn "yourself or have an AI write it for you. The internet (PPP) needs nothing."
-        info "How to make a BBS, with an example: docs/make-a-bbs.md"
-        info "a) PPP only: callers' computers get the internet."
-        info "b) BBS + PPP: your own BBS for callers with a terminal program, and the"
-        info "   internet for computers that dial in."
-        info "c) BBS only: your own BBS, and no internet for callers."
-        local serve_def=a
-        case ${SERVICE:-} in both) serve_def=b ;; bbs) serve_def=c ;; esac
-        ask_choice m "What should callers get: a, b or c" "$serve_def" a b c
-        case $m in a) SERVICE=ppp ;; b) SERVICE=both ;; c) SERVICE=bbs ;; esac
-        if [ "$SERVICE" != ppp ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
-            echo
-            info "Setup puts a small example in deploy/bbs/my-bbs.py, so that callers get"
-            info "something until you replace it with your own."
-            local yn; ask_yes yn "The BBS is yours to write (by hand or with an AI). Go on with it?" y
-            [ "$yn" = y ] || { SERVICE=ppp; info "PPP only, then. Run $CMD again if you change your mind."; }
-        fi
-        service_flags
+    echo; section "What callers get"
+    warn "There is no ready-made BBS in here. If you want one, you have to write it"
+    warn "yourself or have an AI write it for you. The internet (PPP) needs nothing."
+    info "How to make a BBS, with an example: docs/make-a-bbs.md"
+    info "a) PPP only: callers' computers get the internet."
+    info "b) BBS + PPP: your own BBS for callers with a terminal program, and the"
+    info "   internet for computers that dial in."
+    info "c) BBS only: your own BBS, and no internet for callers."
+    local serve_def=a m
+    case ${SERVICE:-} in both) serve_def=b ;; bbs) serve_def=c ;; esac
+    ask_choice m "What should callers get: a, b or c" "$serve_def" a b c
+    case $m in a) SERVICE=ppp ;; b) SERVICE=both ;; c) SERVICE=bbs ;; esac
+    if [ "$SERVICE" != ppp ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
+        echo
+        info "Setup puts a small example in deploy/bbs/my-bbs.py, so that callers get"
+        info "something until you replace it with your own."
+        local yn; ask_yes yn "The BBS is yours to write (by hand or with an AI). Go on with it?" y
+        [ "$yn" = y ] || { SERVICE=ppp; info "PPP only, then. Run $CMD again if you change your mind."; }
     fi
+    service_flags
 
-    if [ "$MODEM" = y ] && [ "$PPP" = y ]; then
+    if [ "$PPP" = y ]; then
         echo; section "Dial-up login"
         info "Once a modem connects, the caller's computer starts its internet connection"
         info "(PPP), which can ask for a username and password."
@@ -557,20 +543,11 @@ questions() {
         PPP_LOGIN=${PPP_LOGIN:-n}
     fi
 
-    if [ "$FAX" = y ]; then
-        echo; section "Fax"
-        info "Faxes are received at up to 33600 bit/s (V.34, V.17, V.29 and V.27 ter) and"
-        info "each one is saved as a PDF file in $DEPLOY/fax/."
-        info "The station name is shown on the sending fax machine's display and report."
-        ask_check FAX_ID "Station name (up to 20 characters)" "${FAX_ID:-SoftFax}" '^[A-Za-z0-9 +._-]{1,20}$' \
-            "Use up to 20 letters, digits, spaces or + . _ - in the station name."
-    fi
-
     if can_autoupdate; then
         echo; section "Automatic updates"
         info "Once a night this machine can look for a newer version of the server and"
         local kept="your settings"
-        if [ "$MODEM" = y ] && [ "$BBS" = y ]; then kept="your settings and BBS"; fi
+        if [ "$BBS" = y ]; then kept="your settings and BBS"; fi
         info "install it. It waits while a call is on, keeps $kept,"
         info "and goes back to the version before if the new one does not start."
         info "The code comes from $(update_source)."
@@ -596,11 +573,6 @@ row() { printf '  %-20s %s\n' "$1" "$2"; }
 
 summary() {
     echo; bold "Your settings"
-    case $LINE_MODE in
-        both) row "Answers" "modems and faxes (a fax is handed to the fax answerer)" ;;
-        fax) row "Answers" "faxes only" ;;
-        *) row "Answers" "modems only" ;;
-    esac
     row "This server" "$LAN_IP (local network $LAN_NET)"
     if [ "$USE_ATA" = y ]; then row "Local ATA" "logs in as $ATA_USER; the modem dials $MODEM_NUMBER"
     else row "Local ATA" "none"; fi
@@ -610,19 +582,16 @@ summary() {
         if [ -n "$PUBLIC_IP" ]; then row "Public address" "$PUBLIC_IP"; fi
     else row "SIP provider" "none"; fi
     row "Ports" "SIP $SIP_PORT/udp, sound $RTP_START-$RTP_END/udp"
-    if [ "$MODEM" = y ]; then
-        row "Extra modem modes" "x2 $(onoff "$X2"), K56flex $(onoff "$K56"), PCM upstream $(onoff "$PCM_UP"),"
-        row "" "Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")"
-        case $SERVICE in
-            both) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), and the internet (PPP)" ;;
-            bbs) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), no internet" ;;
-            *) row "Callers get" "the internet (PPP)" ;;
-        esac
-        if [ "$PPP" = n ]; then :
-        elif [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)"
-        else row "Dial-up login" "none (anyone who calls gets online)"; fi
-    fi
-    if [ "$FAX" = y ]; then row "Fax station name" "\"$FAX_ID\""; fi
+    row "Extra modem modes" "x2 $(onoff "$X2"), K56flex $(onoff "$K56"), PCM upstream $(onoff "$PCM_UP"),"
+    row "" "Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")"
+    case $SERVICE in
+        both) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), and the internet (PPP)" ;;
+        bbs) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), no internet" ;;
+        *) row "Callers get" "the internet (PPP)" ;;
+    esac
+    if [ "$PPP" = n ]; then :
+    elif [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)"
+    else row "Dial-up login" "none (anyone who calls gets online)"; fi
     if can_autoupdate; then row "Automatic updates" "$(onoff "${AUTO_UPDATE:-n}")"; fi
     return 0
 }
@@ -633,7 +602,7 @@ write_configs() {
     umask 077
     mkdir -p "$GEN" "$DEPLOY/logs" "$DEPLOY/bbs"
     # Something to start from; never over a BBS that is there.
-    if [ "$MODEM" = y ] && [ "$BBS" = y ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
+    if [ "$BBS" = y ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
         cp "$ROOT/scripts/example-bbs.py" "$DEPLOY/bbs/my-bbs.py"
     fi
     chmod 700 "$GEN"
@@ -641,21 +610,14 @@ write_configs() {
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
-                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS LINE_MODE FAX FAX_ID \
+                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS \
                  PPP_LOGIN PPP_USER PPP_PASSWORD SERVICE AUTO_UPDATE; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
 
     {
-        printf 'PACER_PORT=%s\nANSWERER_PORT=%s\nFAX_PORT=%s\n' "$PACER_PORT" "$ANSWERER_PORT" "$FAX_PORT"
-        # Profiles: "modem" runs the pacer and the modem answerer, "fax" the
-        # fax answerer. FAX_TARGET points the pacer at faxd for the switch.
-        case $LINE_MODE in
-            both) printf 'COMPOSE_PROFILES=modem,fax\nFAX_TARGET=127.0.0.1:%s\nFAX_ID=%s\n' "$FAX_PORT" "$FAX_ID" ;;
-            fax) printf 'COMPOSE_PROFILES=fax\nFAX_TARGET=\nFAX_ID=%s\n' "$FAX_ID" ;;
-            *) printf 'COMPOSE_PROFILES=modem\nFAX_TARGET=\n' ;;
-        esac
+        printf 'PACER_PORT=%s\nANSWERER_PORT=%s\n' "$PACER_PORT" "$ANSWERER_PORT"
         if [ "$BBS" = y ]; then echo "CALL_PROGRAM=/opt/v90/answer-call.py"; fi
     } > "$GEN/stack.env"
 
@@ -680,13 +642,11 @@ V90_X2=$(yes1 "$X2")
 V90_K56=$(yes1 "$K56")
 V92_PCM_UPSTREAM=$(yes1 "$PCM_UP")
 V92_PCM_ECHO=$(yes1 "$PCM_UP")
-# A fax's V.8 call menu is left unanswered and handed to the fax answerer.
-V90_FAX_HANDOFF=$( [ "$LINE_MODE" = both ] && echo 1 || echo 0 )
 EOF
     # What callers get: the BBS, the internet (PPP) or both.
     printf 'V90_SERVICE=%s\n' "$SERVICE" >> "$GEN/answerer.env"
     # The dial-up login, single-quoted so Compose takes it as it is.
-    if [ "$MODEM" = y ] && [ "$PPP" = y ] && [ "$PPP_LOGIN" = y ]; then
+    if [ "$PPP" = y ] && [ "$PPP_LOGIN" = y ]; then
         printf "# PPP asks callers for this login (PAP).\nPPP_USER='%s'\nPPP_PASSWORD='%s'\n" "$PPP_USER" "$PPP_PASSWORD" >> "$GEN/answerer.env"
     fi
 
@@ -816,28 +776,14 @@ static=yes
 writeprotect=yes
 
 EOF
-        if [ "$LINE_MODE" = fax ]; then
-            cat <<EOF
+        cat <<EOF
 
-; Every call ends up here: a fax, answered by the fax answerer. Its
-; AudioSocket UUID carries the call's id (UNIQUEID), which names its files.
-[modem]
-exten => s,1,Answer()
- same => n,Set(FAXSEQ=000000000000\${CUT(UNIQUEID,.,2)})
- same => n,AudioSocket(\${UNIQUEID:0:8}-\${UNIQUEID:8:2}00-0000-0000-\${FAXSEQ:-12},127.0.0.1:$FAX_PORT)
- same => n,Hangup()
-EOF
-        else
-            cat <<EOF
-
-; Every call ends up here: answered by the modem through the pacer, which
-; switches a fax to the fax answerer when that is on.
+; Every call ends up here: answered by the modem through the pacer.
 [modem]
 exten => s,1,Answer()
  same => n,AudioSocket($UUID,127.0.0.1:$PACER_PORT)
  same => n,Hangup()
 EOF
-        fi
         if [ "$USE_ATA" = y ]; then
             cat <<EOF
 
@@ -884,18 +830,10 @@ check() {
     if "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "module show like app_audiosocket" 2>/dev/null | grep -q Running; then
         good "Asterisk (the phone exchange) is running."
     else warn "Asterisk or its AudioSocket module is not running."; ok=0; fi
-    if [ "${MODEM:-y}" = y ]; then
-        if "${DOCKER[@]}" exec v90modem-answerer sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
-            | grep -qi ":$(printf '%04X' "$ANSWERER_PORT") 0A"; then
-            good "The modem answerer is ready for calls."
-        else warn "The modem answerer is not ready yet."; ok=0; fi
-    fi
-    if [ "${FAX:-n}" = y ]; then
-        if "${DOCKER[@]}" exec v90modem-faxd sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
-            | grep -qi ":$(printf '%04X' "$FAX_PORT") 0A"; then
-            good "The fax answerer is ready for calls."
-        else warn "The fax answerer is not ready yet."; ok=0; fi
-    fi
+    if "${DOCKER[@]}" exec v90modem-answerer sh -c "cat /proc/net/tcp" 2>/dev/null | awk '{print $2, $4}' \
+        | grep -qi ":$(printf '%04X' "$ANSWERER_PORT") 0A"; then
+        good "The modem answerer is ready for calls."
+    else warn "The modem answerer is not ready yet."; ok=0; fi
     if [ "${USE_TRUNK:-n}" = y ] && [ "${TRUNK_REGISTER:-n}" = y ]; then
         local reg=""
         info "Logging in to the SIP provider (up to 20 seconds)..."
@@ -935,7 +873,7 @@ instructions() {
         ata_row "Codec" "G.711 u-law only"
         ata_row "Jitter buffer" "small and fixed"
         info "   and turn OFF silence suppression, echo cancellation and echo suppression."
-        info "   Then the modem or fax machine dials $MODEM_NUMBER (on a PAP2: *99$MODEM_NUMBER)."
+        info "   Then the modem dials $MODEM_NUMBER (on a PAP2: *99$MODEM_NUMBER)."
     fi
     if [ "${USE_TRUNK:-n}" = y ]; then
         step "Let calls in through your router"
@@ -953,14 +891,14 @@ instructions() {
         step "Check this machine's firewall"
         info "   If it has one turned on, allow UDP port $SIP_PORT and UDP $RTP_START-$RTP_END."
     fi
-    if [ "${MODEM:-y}" = y ] && [ "$BBS" = y ]; then
+    if [ "$BBS" = y ]; then
         step "Make your BBS"
         info "   It is deploy/bbs/my-bbs.py, a small example for now. Write your own over it,"
         info "   by hand or with an AI: docs/make-a-bbs.md shows how. The next caller gets"
         info "   the new one, without a restart."
         info "   Call it with a terminal program (HyperTerminal, minicom, BinModem...)."
     fi
-    if [ "${MODEM:-y}" = y ] && [ "$PPP" = y ]; then
+    if [ "$PPP" = y ]; then
         step "Set up the dial-up connection on the calling computer"
         if [ "${PPP_LOGIN:-n}" = y ]; then
             info "   Username: $PPP_USER   Password: the one you chose"
@@ -968,11 +906,6 @@ instructions() {
             info "   Leave the username and password blank."
         fi
         info "   DNS server: 10.0.2.3"
-    fi
-    if [ "${FAX:-n}" = y ]; then
-        step "Find received faxes"
-        info "   In $DEPLOY/fax/: each fax is a PDF, with a .txt beside it that says how"
-        info "   the call went."
     fi
     echo
     bold "Useful commands"
@@ -990,12 +923,8 @@ load_settings() {
         case ${TRUNK_HOST:-} in *signalwire*) TRUNK_SRTP=y ;; *) TRUNK_SRTP=n ;; esac
     fi
     : "${PUBLIC_IP:=}" "${TRUNK_PROVIDER:=}" "${TRUNK_REGISTER:=y}"
-    : "${X2:=y}" "${K56:=n}" "${PCM_UP:=y}" "${QC:=y}" "${V8BIS:=n}" "${FAX_ID:=SoftFax}"
+    : "${X2:=y}" "${K56:=n}" "${PCM_UP:=y}" "${QC:=y}" "${V8BIS:=n}"
     : "${PPP_LOGIN:=n}" "${PPP_USER:=}" "${PPP_PASSWORD:=}"
-    if [ -z "${LINE_MODE:-}" ]; then   # settings from before the line modes
-        if [ -f "$SETTINGS" ] && [ "${FAX:-n}" != y ]; then LINE_MODE=modem; else LINE_MODE=both; fi
-    fi
-    line_flags
     # A server set up before there was a BBS stays as it was: PPP only.
     if [ -z "${SERVICE:-}" ] && [ -f "$SETTINGS" ]; then SERVICE=ppp; fi
     : "${AUTO_UPDATE:=}"
@@ -1075,9 +1004,7 @@ calls_now() {
 
 # Is every part that should run still running, a little after starting?
 parts_up() {
-    local c want=(v90modem-asterisk)
-    [ "$MODEM" = y ] && want+=(v90modem-pacer v90modem-answerer)
-    [ "$FAX" = y ] && want+=(v90modem-faxd)
+    local c want=(v90modem-asterisk v90modem-pacer v90modem-answerer)
     wait_ready || return 1
     sleep 10
     for c in "${want[@]}"; do
@@ -1085,7 +1012,7 @@ parts_up() {
     done
 }
 
-IMAGES=(v90modem-asterisk v90modem-answerer v90modem-faxd)
+IMAGES=(v90modem-asterisk v90modem-answerer)
 
 # update [--auto]: fetch, build, and swap in the new version. The calls keep
 # being answered by the old one until the new one is built.
@@ -1140,6 +1067,15 @@ cmd_update() {
 finish_update() {
     local old=$1 auto=$2 i restart=n
     find_docker; load_settings; derive_ports
+    if was_fax_only; then
+        # Never turn a fax line into a modem line by itself.
+        git -C "$ROOT" rev-parse HEAD > "$GEN/update.failed"
+        git -C "$ROOT" reset --quiet --keep "$old"
+        warn "This server answers faxes only, and newer versions are for modems only. It was"
+        warn "not updated and goes on as it is. The fax server is now: $FAX_URL"
+        return 0
+    fi
+    cp -p "$SETTINGS" "$SETTINGS.before"      # write_configs may drop what only the old version asks
     write_configs
     if compose build; then
         # Not in the middle of anyone's call: wait for up to 3 hours.
@@ -1150,6 +1086,7 @@ finish_update() {
         done
         if [ "$i" != 360 ]; then
             if compose up -d --force-recreate && parts_up; then
+                drop_faxd
                 rm -f "$GEN/update.failed"
                 good "Updated."
                 return 0
@@ -1161,6 +1098,7 @@ finish_update() {
     else warn "The new version could not be built."; git -C "$ROOT" rev-parse HEAD > "$GEN/update.failed"; fi
     info "Going back to the version before."
     git -C "$ROOT" reset --quiet --keep "$old"
+    mv -f "$SETTINGS.before" "$SETTINGS"
     for i in "${IMAGES[@]}"; do
         if "${DOCKER[@]}" image inspect "$i:previous" >/dev/null 2>&1; then "${DOCKER[@]}" tag "$i:previous" "$i"; fi
     done
@@ -1170,12 +1108,19 @@ finish_update() {
 
 cmd_setup() {
     bold "V.90 modem server setup"
-    info "This sets up a dial-up server: modems (and fax machines) call it, and"
-    info "modem callers get online through it. It runs in Docker."
+    info "This sets up a dial-up server: modems call it and get online through it."
+    info "It runs in Docker."
     echo
     find_docker
     load_settings
     OURS=$("${DOCKER[@]}" ps -q --filter name=^v90modem-asterisk$ 2>/dev/null || true)
+
+    if was_fax_only; then
+        warn "This server was set up for faxes only. That is now a project of its own:"
+        warn "  $FAX_URL"
+        local yn; ask_yes yn "Turn this one into a modem server instead?" n
+        [ "$yn" = y ] || { keep_fax_only; exit 0; }
+    fi
 
     local again=n
     if [ -f "$SETTINGS" ] && [ -n "${LAN_IP:-}" ] && [ -n "${LAN_NET:-}" ] && [ -n "${SIP_PORT:-}" ] \
@@ -1220,12 +1165,7 @@ cmd_setup() {
 
     STAGE="saving the settings"
     write_configs
-    # Containers of a part now turned off (a profile no longer chosen) are
-    # not removed by "up": take them away first.
-    local off=()
-    [ "$MODEM" = y ] || off+=(pacer answerer)
-    [ "$FAX" = y ] || off+=(faxd)
-    if [ ${#off[@]} -gt 0 ]; then COMPOSE_PROFILES=modem,fax compose rm -sf "${off[@]}" >/dev/null 2>&1 || true; fi
+    drop_faxd
     echo; bold "Building the server"
     info "The first build downloads and compiles a lot, so it takes a while (longer on"
     info "a slow machine or connection). Lots of text scrolling by is normal. Later"
@@ -1262,20 +1202,13 @@ cmd_status() {
         || info "(no ATA or other device is logged in)"
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "pjsip show registrations" 2>/dev/null | grep -E 'Registered|Rejected|Unregistered|Failed' || true
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "core show channels count" 2>/dev/null | grep -i 'active call' || true
-    if [ "${MODEM:-y}" = y ]; then
-        echo; bold "Recent modem calls (last 24 hours)"
-        "${DOCKER[@]}" logs --since 24h v90modem-answerer 2>&1 | grep -E 'DATA MODE|call summary' | tail -10 \
-            || info "(none)"
-    fi
-    if [ "${FAX:-n}" = y ]; then
-        echo; bold "Recent faxes (last 24 hours; saved in $DEPLOY/fax)"
-        "${DOCKER[@]}" logs --since 24h v90modem-faxd 2>&1 | grep -E 'ended after|closed after' | tail -10 \
-            || info "(none)"
-    fi
+    echo; bold "Recent modem calls (last 24 hours)"
+    "${DOCKER[@]}" logs --since 24h v90modem-answerer 2>&1 | grep -E 'DATA MODE|call summary' | tail -10 \
+        || info "(none)"
     if [ "${1-}" = --show-password ]; then
         echo; bold "Passwords"
         if [ "${USE_ATA:-n}" = y ]; then row "ATA password" "$ATA_PASS"; fi
-        if [ "${MODEM:-y}" = y ] && [ "$PPP" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
+        if [ "$PPP" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
         if [ "${USE_ATA:-n}" != y ] && [ "${PPP_LOGIN:-n}" != y ]; then info "(no passwords to show)"; fi
     fi
     instructions again
@@ -1324,6 +1257,9 @@ main() {
             compose logs -f --tail 50 || true ;;
         restart)
             find_docker; need_setup
+            load_settings
+            ! was_fax_only || die "This server was set up for faxes only, and this version is for modems only.
+       The fax server is now: $FAX_URL"
             compose up -d --force-recreate
             echo; good "Restarted. $CMD status shows how it is doing." ;;
         stop)
@@ -1333,7 +1269,7 @@ main() {
         uninstall)
             find_docker; need_setup
             info "This removes the server's containers and images (the built program)."
-            info "Your settings and received faxes stay in $DEPLOY, so setting it up again"
+            info "Your settings stay in $DEPLOY, so setting it up again"
             info "later only needs $CMD (choose a)."
             local yn; ask_yes yn "Remove the modem server's containers and images?" n
             if [ "$yn" = y ]; then

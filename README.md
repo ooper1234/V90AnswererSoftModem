@@ -1,8 +1,7 @@
 # V90AnswererSoftModem
 
 **The modem engine is a heavily modified
-[BinModem](https://github.com/CasualArclamp/BinModem) 1.3.0; fax uses
-BinModem 5.10.0 with a patch. See [License and credits](#license-and-credits).**
+[BinModem](https://github.com/CasualArclamp/BinModem) 1.3.0. See [License and credits](#license-and-credits).**
 
 **V.92 PCM upstream and the Quick Connect answering side were written for this project by Claude, separately from BinModem's own V.92. They build on BinModem's V.90, V.34, V.8bis and error-correction code.**
 
@@ -11,8 +10,7 @@ BinModem 5.10.0 with a patch. See [License and credits](#license-and-credits).**
 Plug an old modem into a VoIP adapter (ATA), or point a SIP trunk at it, and
 this server answers like an ISP's modem bank: V.90 and V.92 56k down to
 300 bit/s, V.42 error correction with V.42bis/V.44 compression, and a PPP
-internet connection for every caller. Fax machines can call the same number,
-and their faxes arrive as PDFs at up to 33 600 bit/s (V.34 Super G3).
+internet connection for every caller.
 
 ![Dialled in at 53.2 kbit/s, browsing Google in RetroZilla](docs/images/windows-xp-dialup-53k.jpg)
 
@@ -42,8 +40,7 @@ cd V90AnswererSoftModem
 ```
 
 `setup.sh` asks a few questions (ATA or SIP provider, ports, which modes),
-then builds and starts Asterisk, the modem answerer and the fax answerer in
-Docker. Installers for Linux and Windows are on the
+then builds and starts Asterisk and the modem answerer in Docker. Installers for Linux and Windows are on the
 [latest release](https://github.com/ooper1234/V90AnswererSoftModem/releases/latest).
 See [Quick setup](#quick-setup-all-in-one) for the details.
 
@@ -95,68 +92,16 @@ does. HST 16 800 and 4 800 are not implemented.
 
 **Not supported:** B212, B202
 
-## Fax on the same number
+## Faxes
 
-Modems and fax machines can share one number. Every call is answered as a
-modem call. When the call turns out to be a fax, the audio pacer moves it,
-mid-call, to the fax answerer (`faxd`). Two things move it:
+This server answers modems only. Receiving faxes is a project of its own,
+[FaxSoftModemServer](https://github.com/ooper1234/FaxSoftModemServer), on a number of its own. The
+two shared a number before, but a server can only tell a fax from a modem by
+its tones, and plenty of modems use the same ones.
 
-- **A fax's calling tone (CNG):** 1100 Hz for half a second, heard in the
-  call's first 30 seconds. Ordinary (Group 3) fax machines send it.
-- **A fax's V.8 call menu:** a Super G3 machine offers V.34 fax in V.8. With
-  `V90_FAX_HANDOFF=1`, the modem answerer leaves that menu unanswered and
-  hands the call over.
-
-Asterisk takes no part in this: its dialplan stays the plain modem route.
-Asterisk's own fax detection (`FAXOPT(faxdetect)`) is not used; it broke
-modem calls on the same line. The tone detector was checked against 2 190
-recorded modem calls, and it never fired on one.
-
-| Fax mode | Speed (bit/s) | Status |
-|---|---|---|
-| V.34 half-duplex (Super G3) | up to 33 600 | Live-tested over a SIP provider |
-| V.17 | up to 14 400 | Live-tested |
-| V.29, V.27 ter | 9 600, 4 800 | Simulation-tested |
-
-It offers error correction (ECM) and JPEG (T.30 Annex E), so greyscale and
-colour faxes arrive in greyscale and colour. `FAXD_COLOUR=0` turns that off
-(black and white only, no ECM, as before 5.10.0). Colour and greyscale are
-simulation-tested at V.34 and V.17.
-
-`faxd` uses the fax engine of [BinModem](https://github.com/CasualArclamp/BinModem)
-5.10.0 (T.30 with ECM). Its source is in [faxd/](faxd/). The Docker build
-fetches BinModem at its `v5.10.0` tag, checks the commit, and applies
-`faxd/binmodem-5.10.0.patch`. That patch adds `faxd` to the workspace, lets
-the station name contain letters, and makes the V.34 receiver ride through a
-network dropout in the middle of an error-correction block instead of taking
-it for the end of the page (results then show `dropouts=`). With
-`FAXD_CAPTURE=<dir>`, faxd keeps each call's incoming audio, and
-`faxd --replay <file>` runs the call again offline.
-
-Each fax goes in one folder, named by its call id:
-
-| File | Holds |
-|---|---|
-| `<id>.txt` | `status` (SUCCESS, NOPAGES, FAILED or HUNGUP; RECEIVING while the call lasts), pages, `modulation` and `rate` (V.34 adds symbol rate, SNR and retrains), resolution, `ecm`, `colourpages`/`greypages` when some came in tone, and the sender's `station` |
-| `<id>.tif` | The black and white pages, as one multi-page TIFF |
-| `<id>.pdf` | Every page as a PDF, greyscale and colour ones as the JPEG they came in, made once the call ends |
-
-The folder is `deploy/fax/` with setup.sh. With setup.sh's **fax only**
-choice, Asterisk sends every call straight to the fax answerer, with the
-call's id in its AudioSocket UUID.
-
-Run by hand:
-
-```sh
-faxd --listen 127.0.0.1:9312 --dir /var/spool/fax --id SoftFax
-```
-
-- `--id` is the station name callers see (up to 20 characters).
-- `--no-v34` offers only V.17 and slower.
-- Point the pacer at it with `PACE_FAX_TARGET=127.0.0.1:9312`.
-- The pacer and the answerer must share the handoff folder. That is
-  `PACE_FAX_MARKER` (default `/monitor/handoff/fax`) for the pacer, and
-  `V90_FAX_HANDOFF_DIR` for the answerer.
+Updating a server that took modems and faxes makes it answer modems only (the
+faxes you have stay in `deploy/fax/`). One set up for faxes only is not
+updated: it goes on as it is.
 
 ## What you need
 
@@ -221,15 +166,7 @@ brackets; a mistyped answer is simply asked again.
   start with them as they are, or to go through the questions again with
   your answers as the defaults.
 
-It also asks what answers the calls:
-
-| Choice | Calls are answered by | Containers |
-|---|---|---|
-| **a) Modem and fax** (default) | The modem; a fax is switched to the fax answerer automatically (see [Fax](#fax-on-the-same-number)) | Asterisk, pacer, modem answerer, fax answerer |
-| **b) Fax only** | The fax answerer, straight from Asterisk | Asterisk, fax answerer |
-| **c) Modem only** | The modem | Asterisk, pacer, modem answerer |
-
-And what modem callers get:
+It also asks what callers get:
 
 | Choice | A caller gets |
 |---|---|
@@ -241,16 +178,14 @@ And what modem callers get:
 > have an AI write it for you. Setup puts in a small example to start from;
 > [Make your own BBS](docs/make-a-bbs.md) shows how, with a text to give to an AI.
 
-With a fax, it asks for the station name the fax sends (`SoftFax` by
-default). Then it writes the configuration, builds and starts those
-containers, checks them, and prints the settings to type into your ATA.
+Then it writes the configuration, builds and starts the containers, checks them, and prints the settings to type into your ATA.
 
 Afterwards:
 
 | Command | Does |
 |---|---|
 | `./setup.sh` | Change settings (your previous answers are the defaults) |
-| `./setup.sh status` | What is running, registrations, recent calls and faxes |
+| `./setup.sh status` | What is running, registrations, recent calls |
 | `./setup.sh status --show-password` | The same, plus the ATA's password |
 | `./setup.sh logs` | Follow the logs |
 | `./setup.sh update` | Update to the newest version now |
@@ -333,7 +268,7 @@ It keeps these files in `deploy/generated/`:
 | `pjsip.conf` | Asterisk's SIP accounts: the ATA and the SIP provider |
 | `extensions.conf` | Which numbers reach the modem |
 | `rtp.conf` | The RTP audio port range |
-| `stack.env` | The internal AudioSocket ports, which parts run (`COMPOSE_PROFILES`: `modem,fax`, `fax` or `modem`), and the fax answerer's settings |
+| `stack.env` | The internal AudioSocket ports |
 
 To change a modem option that setup.sh does not ask about, edit
 `deploy/generated/answerer.env` and run `./setup.sh restart`. Running
@@ -360,8 +295,6 @@ option on and `0` off.
 | `B103_V42` | off | V.42 on Bell 103 |
 | `V22_V42` | on | `0` turns V.42 off on V.22bis |
 | `ECHO_TAPS` | `256` | Length of the echo canceller |
-| `V90_FAX_HANDOFF` | asked (fax) | Leave a fax's V.8 call menu for the fax answerer (see [Fax](#fax-on-the-same-number)) |
-| `V90_FAX_HANDOFF_DIR` | `/handoff` | Where that hand-over is marked for the pacer |
 | `PPP_USER`, `PPP_PASSWORD` | asked (login) | With SLiRP: the PAP login PPP callers must give; unset means no login |
 
 ### Command-line options
@@ -389,8 +322,7 @@ in `deploy/compose.yaml`. The main ones:
 With setup.sh, calls pass through `server-files/audio_pace.py`, which
 evens out late and lost packets. Its settings are in `deploy/compose.yaml`
 (`PACE_TX_LEAD` is how many 20 ms frames it keeps ready; `5` suits most
-lines). `PACE_FAX_TARGET` is the fax answerer's address; empty turns fax
-off. After editing that file, run `./setup.sh restart`.
+lines). After editing that file, run `./setup.sh restart`.
 
 ## Asterisk setup
 
@@ -420,7 +352,7 @@ On the ATA's modem port:
 - Codec G.711 **u-law** only.
 - Silence suppression, echo cancellation and echo suppression off.
 - A small fixed jitter buffer.
-- Modem or fax mode on if the ATA has one (on a PAP2, dial `*99` before
+- Modem mode on if the ATA has one (on a PAP2, dial `*99` before
   the number, for example `*995551000`).
 
 ## Dialling in
@@ -468,7 +400,6 @@ Run the tests:
 cargo test --release --manifest-path third_party/BinModem/Cargo.toml -p binmodemffi -p datapump -p ec
 cmake --build build --target legacy_detect_test && ./build/legacy_detect_test
 python3 -m pytest server-files/tests     # the audio pacer, and handing callers to a BBS or PPP
-docker build -f deploy/faxd/Dockerfile .  # builds faxd and runs its V.34 and G3 loopback tests
 ```
 
 For a byte-for-byte echo endpoint instead of PPP, run a second daemon on
@@ -484,8 +415,7 @@ V.34, V.42, V.90/V.92.
 ## License and credits
 
 GNU GPL v3; see `LICENSE`. The vendored BinModem is GPL-3.0-or-later; its
-license and notices are in `third_party/BinModem/`. The fax answerer is
-built on BinModem 5.10.0, which is also GPL-3.0-or-later. BinModem upstream:
+license and notices are in `third_party/BinModem/`. BinModem upstream:
 https://github.com/CasualArclamp/BinModem
 
 The optional SLiRP backend has its own license. This product includes

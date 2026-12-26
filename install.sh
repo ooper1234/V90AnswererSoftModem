@@ -83,6 +83,23 @@ fetch_tarball() {
     tar -C "$src" -cf - --exclude=./deploy/generated --exclude=./deploy/bbs . | tar -C "$DIR" -xf -
 }
 
+# A server set up for faxes only, by a version that still had them: newer ones
+# answer modems only, so ask before the code it runs on is replaced.
+FAX_URL=https://github.com/ooper1234/FaxSoftModemServer
+TO_MODEM=n
+ask_fax_only() {
+    grep -qx 'LINE_MODE=fax' "$DIR/deploy/generated/settings.env" 2>/dev/null || return 0
+    warn "The server in $DIR was set up for faxes only. Newer versions answer"
+    warn "modems only; the fax server is now a project of its own:"
+    warn "  $FAX_URL"
+    local yn=n
+    { read -r -p "  Turn this one into a modem server instead? [y/N] " yn </dev/tty; } 2>/dev/null || yn=n
+    case $yn in
+        [Yy]*) TO_MODEM=y; echo ;;
+        *) info "Nothing was changed; it goes on receiving faxes as it is."; exit 0 ;;
+    esac
+}
+
 # git (or at least curl or wget) to download with; offer to install git.
 need_downloader() {
     command -v git >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 \
@@ -142,6 +159,7 @@ main() {
         echo
     fi
 
+    ask_fax_only
     need_downloader
 
     if [ -d "$DIR/.git" ]; then
@@ -187,6 +205,7 @@ main() {
         good "Downloaded."
     fi
 
+    if [ "$TO_MODEM" = y ]; then sed -i 's/^LINE_MODE=fax$/LINE_MODE=modem/' "$DIR/deploy/generated/settings.env"; fi
     chmod +x "$DIR/setup.sh"
     cd "$DIR"
     if [ -n "${V90_INSTALL_ONLY:-}" ]; then
