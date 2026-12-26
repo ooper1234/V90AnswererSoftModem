@@ -265,8 +265,16 @@ version does not build or start, it goes back to the one before and waits for
 a newer one. Your settings and BBS are kept. What it did is in
 `deploy/logs/update.log`. On Windows, run the installer again to update.
 
+**Ready-made images.** On an ordinary PC (x86-64), setup downloads the
+programs already built from [GitHub Packages](https://github.com/ooper1234?tab=packages&repo_name=V90AnswererSoftModem):
+`ghcr.io/ooper1234/v90modem-asterisk`, `-answerer` and `-faxd`, tagged with the
+commit they were built from. It builds them itself, which takes several
+minutes, on other machines (such as a Raspberry Pi), if you edited the code in
+a git checkout, or if there are none for your version yet. To always build:
+`V90_BUILD=1 ./setup.sh`.
+
 Settings and passwords are kept in `deploy/generated/`, readable only by
-you. The first build takes several minutes. See
+you. See
 [Configuration](#configuration) to change things afterwards.
 
 For your own Asterisk instead, or no Docker, install by hand:

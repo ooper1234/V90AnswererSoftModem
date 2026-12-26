@@ -6,3 +6,5 @@ Dockerfile text eol=lf
 *.wav binary
 *.sln binary
 *.patch text eol=lf
+# A download without git says here which commit it is (see setup.sh).
+deploy/VERSION export-subst

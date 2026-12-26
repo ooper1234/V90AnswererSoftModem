@@ -1,0 +1,60 @@
+# Builds the server's three Docker images and publishes them to GitHub
+# Packages (ghcr.io), tagged with the commit they were built from. setup.sh
+# downloads the ones for its own commit instead of compiling everything.
+name: Packages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asterisk
+            dockerfile: deploy/asterisk/Dockerfile
+            about: Asterisk with the AudioSocket patches the V.90 modem server needs
+            licence: GPL-2.0-only
+          - name: answerer
+            dockerfile: Dockerfile
+            about: The V.90 modem server's modem answerer
+            licence: GPL-3.0-only
+          - name: faxd
+            dockerfile: deploy/faxd/Dockerfile
+            about: The V.90 modem server's fax answerer
+            licence: GPL-3.0-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/v90modem-${{ matrix.name }}:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/v90modem-${{ matrix.name }}:latest
+          labels: |
+            org.opencontainers.image.title=v90modem-${{ matrix.name }}
+            org.opencontainers.image.description=${{ matrix.about }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=${{ matrix.licence }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max
