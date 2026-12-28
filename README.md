@@ -418,12 +418,49 @@ and `.` `_` `@` `-`, but no spaces, so no quotes are needed. Capitals count:
 | `./setup.sh user remove mike` | Remove mike |
 | `./setup.sh user list` | Show who can log in |
 
+Or edit `deploy/generated/ppp/users.env` yourself, with a line for each user:
+
+```sh
+mike=password
+anna="a password with spaces"
+joe=password 192.168.1.245
+```
+
+(The address after joe's password is for [callers on your local
+network](#callers-on-your-local-network) only.) Both ways work together, but
+`setup.sh` stores passwords hashed, which is better: a BBS of your own runs as
+the user who owns this file, and could read it. Keep the file to yourself
+either way, as a hash from it is enough to log in.
+
 A change counts from the next call, without a restart. With at least one user
 (or the login that `setup.sh` asks for, which goes on working) every PPP
-caller has to log in; with none, anyone gets online. The users are in
-`deploy/generated/ppp/users`, a `name:hash` line each, and an update keeps
-them. The passwords are stored hashed, but keep the file to yourself: like a
-password, a hash from it is enough to log in.
+caller has to log in; with none, anyone gets online. A line that cannot be
+read is skipped, and `./setup.sh logs` says so. An update keeps the users.
+
+### Callers on your local network
+
+Normally callers are hidden behind the server (SLiRP): they reach the internet
+and your network, but nothing can connect to them. For LAN games, say, `setup.sh`
+can put them on your local network instead, each with an address there. Run
+`./setup.sh`, choose b, answer y to "Put callers on your local network?", and
+give a range of free addresses outside your router's DHCP range, like
+`192.168.1.240-192.168.1.249`. Each caller gets a free one. To give someone
+always the same one, also outside that range if you like:
+
+```sh
+./setup.sh user add mike 192.168.1.245
+./setup.sh user address mike 192.168.1.246    # change it
+./setup.sh user address mike any              # any free one again
+```
+
+Good to know:
+
+- Every caller must log in, and is then on your network like any computer
+  there. Only add people you trust.
+- It needs Linux on your own network: not Docker Desktop on Windows, and not a
+  rented server. It uses the real `pppd` and the kernel's PPP.
+- Broadcasts are not passed on, so a game may not show up in a list of LAN
+  games. Join by typing the other computer's IP address.
 
 ## PPP options
 

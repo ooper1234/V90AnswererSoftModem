@@ -60,7 +60,7 @@ services:
       # Your own BBS, if there is one: my-bbs.py and what it keeps.
       - ./bbs:/bbs
       - ./logs:/var/log/v90
-      # The PPP users that "setup.sh user add" makes, read at every call.
+      # The PPP users (users.env), read at every call.
       - ./generated/ppp:/etc/v90-ppp:ro
     logging:
       options: {max-size: "20m", max-file: "3"}

@@ -1,0 +1,6 @@
+# Added by setup.sh when callers go on the local network (scripts/ppp-lan.py):
+# the kernel's PPP, and the right to add the callers' network links.
+services:
+  answerer:
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/ppp:/dev/ppp"]

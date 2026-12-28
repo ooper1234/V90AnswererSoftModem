@@ -250,6 +250,19 @@ find_docker() {
        (elsewhere, install Docker's compose plugin), then run $CMD again."; fi
 }
 
+# Callers on the local network (scripts/ppp-lan.py) need the kernel's PPP, which
+# Docker Desktop's machine is no place for: that is not on the local network.
+can_lan() { [ -z "${V90_SETUP_CMD:-}" ] && [ "$(uname -s)" = Linux ]; }
+on_lan() { [ "${PPP:-n}" = y ] && [ "${PPP_LAN:-n}" = y ]; }
+kernel_ppp() {
+    on_lan && [ ! -c /dev/ppp ] || return 0
+    info "Turning on PPP in the kernel (needs sudo)."
+    sudo modprobe ppp_generic 2>/dev/null && [ -c /dev/ppp ] \
+        || die "This kernel has no PPP, so callers cannot be on your local network. (On Ubuntu:
+       sudo apt-get install linux-modules-extra-\$(uname -r).) Or run $CMD and choose n there."
+    echo ppp_generic | sudo tee /etc/modules-load.d/v90modem.conf >/dev/null || true
+}
+
 # Building needs room: warn (but go on) when the disk Docker uses is nearly full.
 check_disk() {
     local root free_kb
@@ -263,7 +276,9 @@ check_disk() {
 }
 
 compose() {
-    "${COMPOSE[@]}" -f "$DEPLOY/compose.yaml" --env-file "$GEN/stack.env" "$@"
+    local files=(-f "$DEPLOY/compose.yaml")
+    if on_lan && [ -f "$DEPLOY/compose.lan.yaml" ]; then files+=(-f "$DEPLOY/compose.lan.yaml"); fi
+    "${COMPOSE[@]}" "${files[@]}" --env-file "$GEN/stack.env" "$@"
 }
 
 # Faxes were part of this server once (on the modem's number, or alone).
@@ -521,12 +536,24 @@ questions() {
 
     if [ "$PPP" = y ]; then
         echo; section "Dial-up login"
+        ask_lan
         info "Once a modem connects, the caller's computer starts its internet connection"
         info "(PPP), which can ask for a username and password."
-        info "  n: anyone who calls gets online; the dialer's username and password are"
-        info "     left blank (simplest)."
-        info "  y: callers must type the username and password you choose here."
-        ask_yes PPP_LOGIN "Require a username and password?" "${PPP_LOGIN:-n}"
+        if [ "$PPP_LAN" = y ]; then
+            info "Callers on your local network must always log in."
+            info "  y: choose a username and password here. You can add more users later."
+            info "  n: only the users you have added get in ($CMD user add NAME)."
+        else
+            info "  n: anyone who calls gets online; the dialer's username and password are"
+            info "     left blank (simplest). If you have added users ($CMD user add"
+            info "     NAME), everyone must log in all the same."
+            info "  y: callers must type the username and password you choose here."
+        fi
+        while true; do
+            ask_yes PPP_LOGIN "Require a username and password?" "$([ "$PPP_LAN" = y ] && echo y || echo "${PPP_LOGIN:-n}")"
+            [ "$PPP_LOGIN" = n ] && [ "$PPP_LAN" = y ] && [ "$(user_count)" = 0 ] || break
+            warn "There are no other users yet ($CMD user add NAME), so this one is needed."
+        done
         if [ "$PPP_LOGIN" = y ]; then
             ask_check PPP_USER "Dial-up username" "${PPP_USER:-dialup}" '^[A-Za-z0-9_.@-]{1,64}$' \
                 "Use letters, digits, '.', '_', '@' or '-' in the username."
@@ -553,6 +580,47 @@ questions() {
         info "The code comes from $(update_source)."
         ask_yes AUTO_UPDATE "Update automatically?" "${AUTO_UPDATE:-n}"
     fi
+}
+
+# An IPv4 address as a number, and whether one is in a network (A.B.C.D/N).
+ip_number() { local a b c d; IFS=. read -r a b c d <<< "$1"; echo $(( (10#$a << 24) + (10#$b << 16) + (10#$c << 8) + 10#$d )); }
+in_net() {
+    local bits=${2#*/} mask
+    mask=$(( bits == 0 ? 0 : (0xffffffff << (32 - bits)) & 0xffffffff ))
+    [ $(( $(ip_number "$1") & mask )) = $(( $(ip_number "${2%/*}") & mask )) ]
+}
+
+# What is wrong with a range of addresses for callers, if anything.
+pool_problem() {
+    local first=${1%-*} last=${1#*-} here
+    [[ $first =~ $IPV4 && $last =~ $IPV4 ]] || { echo "Type two addresses with a - between them."; return; }
+    in_net "$first" "$LAN_NET" && in_net "$last" "$LAN_NET" || { echo "Both must be in your local network, $LAN_NET."; return; }
+    first=$(ip_number "$first"); last=$(ip_number "$last"); here=$(ip_number "$LAN_IP")
+    [ "$first" -le "$last" ] && [ $((last - first)) -lt 256 ] || { echo "The first must be the lower one, with 256 addresses at most."; return; }
+    if [ "$here" -ge "$first" ] && [ "$here" -le "$last" ]; then echo "$LAN_IP is this server's own address."; fi
+}
+
+ask_lan() {
+    local problem
+    if ! can_lan; then PPP_LAN=n; return 0; fi
+    info "Callers can get online in one of two ways:"
+    info "  n: through this server, which hides them: they reach the internet and your"
+    info "     network, but nothing can connect to them (simplest)."
+    info "  y: as a computer on your local network, with an address of their own there."
+    info "     For LAN games, for instance. Only for callers you trust, and only if"
+    info "     this server is on your own network (not a rented one)."
+    ask_yes PPP_LAN "Put callers on your local network?" "${PPP_LAN:-n}"
+    [ "$PPP_LAN" = y ] || return 0
+    info "Each caller gets one of a few addresses. Choose free ones, outside those your"
+    info "router gives out by itself (its DHCP range)."
+    while true; do
+        ask_check PPP_LAN_POOL "Addresses for callers (first-last)" "${PPP_LAN_POOL:-${LAN_IP%.*}.240-${LAN_IP%.*}.249}" '^[0-9.]+-[0-9.]+$' \
+            "Type two addresses, like 192.168.1.240-192.168.1.249."
+        problem=$(pool_problem "$PPP_LAN_POOL")
+        [ -n "$problem" ] || break
+        warn "$problem"; PPP_LAN_POOL=
+    done
+    echo
 }
 
 onoff() { [ "$1" = y ] && echo on || echo off; }
@@ -589,6 +657,7 @@ summary() {
         bbs) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), no internet" ;;
         *) row "Callers get" "the internet (PPP)" ;;
     esac
+    if on_lan; then row "Callers' addresses" "$PPP_LAN_POOL, on your local network"; fi
     if [ "$PPP" = n ]; then :
     elif [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)$(more_users)"
     elif [ "$(user_count)" != 0 ]; then row "Dial-up login" "$(user_count) user(s) ($CMD user list)"
@@ -599,13 +668,38 @@ summary() {
 
 # --- PPP users ---------------------------------------------------------------
 
-# Besides the one login setup asks for: a line each, name:hash. The answerer
-# reads the file for every call (scripts/ppp-slirp.py).
-USERS=$GEN/ppp/users
+# Besides the one login setup asks for: a line each, name=password, perhaps with
+# an address after it. The answerer reads the file for every call
+# (scripts/ppp_users.py).
+USERS=$GEN/ppp/users.env
 
-user_count() { if [ -f "$USERS" ]; then grep -c . "$USERS" || true; else echo 0; fi; }
+user_names() { if [ -f "$USERS" ]; then awk -F= '!/^[ \t]*(#|\r?$)/ { gsub(/[ \t]/, "", $1); print $1 }' "$USERS"; fi; }
+user_count() { user_names | awk 'END { print NR }'; }
 more_users() { local n; n=$(user_count); [ "$n" = 0 ] || printf ', and %s more user(s)' "$n"; }
-has_user() { [ -f "$USERS" ] && awk -F: -v n="$1" '$1 == n { f = 1 } END { exit !f }' "$USERS"; }
+has_user() { user_names | awk -v n="$1" '$0 == n { f = 1 } END { exit !f }'; }
+# The secret of a user, as it stands in the file, and the address after it.
+user_rest() { awk -v n="$1" '{ i = index($0, "="); k = substr($0, 1, i - 1); gsub(/[ \t]/, "", k)
+    if (i && k == n) { r = substr($0, i + 1); gsub(/^[ \t]+|[ \t\r]+$/, "", r); print r; exit } }' "$USERS"; }
+user_address() { user_rest "$1" | awk 'NF > 1 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $NF }'; }
+
+# The file, with how to write it; and the users of the first version that had
+# any, which kept them as name:hash in another file. That one stays until the
+# new version runs: without it the old one would let anyone in.
+start_users() {
+    mkdir -p "$GEN/ppp"
+    [ ! -f "$USERS" ] || return 0
+    { cat <<'EOF'
+# PPP users, one on each line. A change counts from the next call.
+#   mike=password
+#   anna="a password with spaces"
+#   joe=password 192.168.1.245
+# The address is for callers on your local network only: always that one.
+# "setup.sh user add NAME" adds a user too, and stores the password hashed.
+EOF
+      if [ -f "$GEN/ppp/users" ]; then sed 's/:/=/' "$GEN/ppp/users"; fi; } > "$USERS.new.$$"
+    chmod 600 "$USERS.new.$$"
+    mv -f "$USERS.new.$$" "$USERS"
+}
 
 # The crypt(3) hash of a password, which goes in through a pipe so that no
 # list of running programs shows it.
@@ -615,13 +709,13 @@ hash_password() {
     fi
 }
 
-# save_user NAME [HASH]: replaces or adds the user, or without HASH removes it.
+# save_user NAME [SECRET [ADDRESS]]: replaces or adds the user, or without SECRET removes it.
 # All at once, so that a call never finds half a file.
 save_user() {
     local new=$USERS.new.$$
     umask 077
-    { if [ -f "$USERS" ]; then awk -F: -v n="$1" '$1 != n' "$USERS"; fi
-      if [ -n "${2-}" ]; then printf '%s:%s\n' "$1" "$2"; fi; } > "$new"
+    { awk -F= -v n="$1" '{ k = $1; gsub(/[ \t]/, "", k) } k != n || !/=/' "$USERS"
+      if [ -n "${2-}" ]; then printf '%s=%s\n' "$1" "$2${3:+ $3}"; fi; } > "$new"
     mv -f "$new" "$USERS"
 }
 
@@ -638,30 +732,48 @@ new_password() { # VAR
 }
 
 cmd_user() {
-    local what=${1-} name=${2-} pass hash yn
+    local what=${1-} name=${2-} address=${3-} pass hash yn
     need_setup; load_settings
+    if [ -w "$GEN" ]; then (umask 077; start_users); fi
     case $what in
         list)
             [ $# = 1 ] || die "Type: $CMD user list" ;;
-        add|password|remove)
-            [ $# = 2 ] || die "Type: $CMD user $what NAME"
+        add|password|remove|address)
+            case $what in
+                add) [ $# = 2 ] || [ $# = 3 ] || die "Type: $CMD user add NAME, or $CMD user add NAME ADDRESS" ;;
+                address) [ $# = 3 ] || die "Type: $CMD user address NAME ADDRESS, or $CMD user address NAME any" ;;
+                *) [ $# = 2 ] || die "Type: $CMD user $what NAME" ;;
+            esac
             [[ $name =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] \
                 || die "Use letters, digits, '.', '_', '@' or '-' in the username."
             if [ "$PPP_LOGIN" = y ] && [ "$name" = "$PPP_USER" ]; then
                 die "$name is the login chosen in setup. To change it, run $CMD and choose b."
             fi
-            mkdir -p "$GEN/ppp" 2>/dev/null && [ -w "$GEN/ppp" ] \
+            if [ -n "$address" ] && [ "$address" != any ]; then
+                on_lan || die "Callers have addresses of their own only on your local network. Run $CMD
+       and choose b to put them there."
+                [[ $address =~ $IPV4 ]] && in_net "$address" "$LAN_NET" && [ "$address" != "$LAN_IP" ] \
+                    || die "$address is not a free address in your local network, $LAN_NET."
+                for yn in $(user_names); do
+                    [ "$yn" = "$name" ] || [ "$(user_address "$yn")" != "$address" ] || die "$yn has $address already."
+                done
+            fi
+            [ "$address" != any ] || address=
+            [ -w "$GEN/ppp" ] && [ -f "$USERS" ] \
                 || die "Cannot write in $GEN/ppp. If it belongs to root: sudo chown -R $(id -un) $GEN/ppp" ;;
         *) die "Type one of:
   $CMD user add NAME        a new PPP user (asks for a password)
   $CMD user password NAME   change a user's password
   $CMD user remove NAME     remove a user
-  $CMD user list            who can log in" ;;
+  $CMD user list            who can log in
+Only with callers on your local network:
+  $CMD user add NAME ADDRESS       a new user who always gets that address
+  $CMD user address NAME ADDRESS   the same for a user there is (any: a free one)" ;;
     esac
     case $what in
         list)
             if [ "$PPP_LOGIN" = y ]; then row "$PPP_USER" "chosen in setup"; fi
-            if [ -f "$USERS" ]; then cut -d: -f1 "$USERS" | sed 's/^/  /'; fi
+            for yn in $(user_names); do row "$yn" "$(user_address "$yn")"; done
             if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 0 ]; then
                 info "No users: anyone who calls gets online without a login."
             fi
@@ -679,16 +791,23 @@ cmd_user() {
     if [ "$what" = remove ]; then
         if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 1 ]; then
             warn "$name is the last user. Without any, anyone who calls gets online without a login."
+            if on_lan; then warn "(On your local network nobody gets in, then.)"; fi
             ask_yes yn "Remove it all the same?" n
             [ "$yn" = y ] || { info "Nothing changed."; return 0; }
         fi
         save_user "$name"
         good "Removed $name. A call that is on now goes on until it ends."
+    elif [ "$what" = address ]; then
+        hash=$(user_rest "$name")
+        if [ -n "$(user_address "$name")" ]; then hash=$(sed -E 's/[ \t]+[0-9.]+$//' <<< "$hash"); fi
+        save_user "$name" "$hash" "$address"
+        good "$name gets ${address:-a free address} from now on."
     else
+        [ "$what" = add ] || address=$(user_address "$name")
         new_password pass
         hash=$(hash_password "$pass") || hash=
         [[ $hash == '$6$'* ]] || die "The password could not be stored: install openssl and try again. Nothing was changed."
-        save_user "$name" "$hash"
+        save_user "$name" "$hash" "$address"
         if [ "$what" = add ]; then good "Added $name."; else good "New password for $name."; fi
     fi
     [ "$PPP" = y ] || warn "Callers get only the BBS now, so PPP users have no use yet ($CMD changes that)."
@@ -696,7 +815,7 @@ cmd_user() {
     # A server started by an older version does not have the folder with the users.
     if [ "$("${DOCKER[@]}" inspect -f '{{.State.Running}}' v90modem-answerer 2>/dev/null)" != true ]; then
         info "The server is not running; it counts from the next start."
-    elif "${DOCKER[@]}" exec v90modem-answerer sh -c 'grep -q v90-ppp /proc/mounts && grep -q PPP_USERS_FILE ppp-slirp.py' 2>/dev/null; then
+    elif "${DOCKER[@]}" exec v90modem-answerer sh -c 'grep -q v90-ppp /proc/mounts && test -f ppp_users.py' 2>/dev/null; then
         info "It counts from the next call on."
     else
         warn "The running server is from before there were several users. Run $CMD and"
@@ -708,7 +827,8 @@ cmd_user() {
 
 write_configs() {
     umask 077
-    mkdir -p "$GEN" "$GEN/ppp" "$DEPLOY/logs" "$DEPLOY/bbs"
+    mkdir -p "$GEN" "$DEPLOY/logs" "$DEPLOY/bbs"
+    start_users
     # Something to start from; never over a BBS that is there.
     if [ "$BBS" = y ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
         cp "$ROOT/scripts/example-bbs.py" "$DEPLOY/bbs/my-bbs.py"
@@ -719,7 +839,7 @@ write_configs() {
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
                  TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS \
-                 PPP_LOGIN PPP_USER PPP_PASSWORD SERVICE AUTO_UPDATE; do
+                 PPP_LOGIN PPP_USER PPP_PASSWORD PPP_LAN PPP_LAN_POOL PPP_LAN_DNS SERVICE AUTO_UPDATE; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
@@ -756,6 +876,10 @@ EOF
     # The dial-up login, single-quoted so Compose takes it as it is.
     if [ "$PPP" = y ] && [ "$PPP_LOGIN" = y ]; then
         printf "# PPP asks callers for this login (PAP).\nPPP_USER='%s'\nPPP_PASSWORD='%s'\n" "$PPP_USER" "$PPP_PASSWORD" >> "$GEN/answerer.env"
+    fi
+    if on_lan; then
+        printf '# Callers go on the local network, through pppd.\nPPP_LAN_POOL=%s\nPPP_LAN_IP=%s\nPPP_LAN_DNS=%s\n' \
+            "$PPP_LAN_POOL" "$LAN_IP" "$PPP_LAN_DNS" >> "$GEN/answerer.env"
     fi
 
     cat > "$GEN/rtp.conf" <<EOF
@@ -1016,7 +1140,11 @@ instructions() {
         else
             info "   Leave the username and password blank."
         fi
-        info "   DNS server: 10.0.2.3"
+        info "   DNS server: $(if on_lan; then echo "$PPP_LAN_DNS"; else echo 10.0.2.3; fi)"
+        if on_lan; then
+            info "   Each caller gets one of the addresses $PPP_LAN_POOL. To give"
+            info "   someone always the same one: $CMD user address NAME ADDRESS."
+        fi
     fi
     echo
     bold "Useful commands"
@@ -1036,6 +1164,7 @@ load_settings() {
     : "${PUBLIC_IP:=}" "${TRUNK_PROVIDER:=}" "${TRUNK_REGISTER:=y}"
     : "${X2:=y}" "${K56:=n}" "${PCM_UP:=y}" "${QC:=y}" "${V8BIS:=n}"
     : "${PPP_LOGIN:=n}" "${PPP_USER:=}" "${PPP_PASSWORD:=}"
+    : "${PPP_LAN:=n}" "${PPP_LAN_POOL:=}" "${PPP_LAN_DNS:=1.1.1.1}"
     # A server set up before there was a BBS stays as it was: PPP only.
     if [ -z "${SERVICE:-}" ] && [ -f "$SETTINGS" ]; then SERVICE=ppp; fi
     : "${AUTO_UPDATE:=}"
@@ -1198,7 +1327,7 @@ finish_update() {
         if [ "$i" != 360 ]; then
             if compose up -d --force-recreate && parts_up; then
                 drop_faxd
-                rm -f "$GEN/update.failed"
+                rm -f "$GEN/update.failed" "$GEN/ppp/users"
                 good "Updated."
                 return 0
             fi
@@ -1284,6 +1413,7 @@ cmd_setup() {
     check_disk
     echo
     STAGE="building"
+    kernel_ppp
     compose build || die "The build failed. The messages just above say why (most often: no internet
        connection, or a full disk). Your answers are saved: fix that, run $CMD
        again and choose a."
@@ -1295,6 +1425,7 @@ cmd_setup() {
     sleep 3
     STAGE=done
     if check; then
+        rm -f "$GEN/ppp/users"      # users.env has them (start_users)
         echo; printf '%s%s%s\n' "$C_G$C_B" "All set: the server is running." "$C_0"
     else
         echo; warn "The server is running, but something above needs a look."
@@ -1334,7 +1465,7 @@ usage() {
         "$CMD status --show-password" "the same, also showing the passwords" \
         "$CMD logs" "watch the server work (Ctrl-C stops watching)" \
         "$CMD user add NAME" "another PPP user, with a password of their own" \
-        "$CMD user list" "the PPP users (also: password NAME, remove NAME)" \
+        "$CMD user list" "the PPP users ($CMD user shows the rest)" \
         "$CMD update" "update to the newest version now" \
         "$CMD autoupdate on|off" "update by itself every night, or not" \
         "$CMD restart" "restart it (also after editing its config files)" \
@@ -1374,7 +1505,7 @@ main() {
             load_settings
             ! was_fax_only || die "This server was set up for faxes only, and this version is for modems only.
        The fax server is now: $FAX_URL"
-            mkdir -p "$GEN/ppp"     # or Docker makes it, as root
+            (umask 077; start_users)     # or Docker makes the folder, as root
             compose up -d --force-recreate
             echo; good "Restarted. $CMD status shows how it is doing." ;;
         stop)
