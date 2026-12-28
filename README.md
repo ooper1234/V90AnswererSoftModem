@@ -380,22 +380,6 @@ with the default SLiRP backend, unless you chose a dial-up login in
 `setup.sh` or added users: then enter that username and password. Set the
 connection's DNS to `10.0.2.3`.
 
-### Several users
-
-```sh
-./setup.sh user add alice        # asks for alice's password
-./setup.sh user list
-./setup.sh user password alice   # a new password
-./setup.sh user remove alice
-```
-
-A change counts from the next call, without a restart. With at least one user
-(or the login that `setup.sh` asks for, which goes on working) every PPP
-caller has to log in; with none, anyone gets online. The users are in
-`deploy/generated/ppp/users`, a `name:hash` line each, and an update keeps
-them. The passwords are stored hashed, but keep the file to yourself: like a
-password, a hash from it is enough to log in.
-
 To make a modem prefer V.90, add an extra initialisation command such as:
 
 ```text
@@ -412,6 +396,34 @@ To greet those callers with a BBS of your own, choose it in `setup.sh` and see
 Several modems can call at once: each call runs in its own process with its
 own training, error correction and PPP. Two modems can share one Windows
 connection with [Multilink PPP](scripts/multilink/README.md).
+
+### Several users
+
+To give each person their own login, run this in the server's folder, with
+their username in place of `mike`:
+
+```sh
+./setup.sh user add mike
+```
+
+It then asks for mike's password, twice. Nothing shows while you type, and the
+password does not go in the command itself. Usernames can have letters, digits
+and `.` `_` `@` `-`, but no spaces, so no quotes are needed. Capitals count:
+`Mike` and `mike` are two users. Run it again for the next person.
+
+| Command | Does |
+|---|---|
+| `./setup.sh user add mike` | Add mike, and ask for a password |
+| `./setup.sh user password mike` | Change mike's password later |
+| `./setup.sh user remove mike` | Remove mike |
+| `./setup.sh user list` | Show who can log in |
+
+A change counts from the next call, without a restart. With at least one user
+(or the login that `setup.sh` asks for, which goes on working) every PPP
+caller has to log in; with none, anyone gets online. The users are in
+`deploy/generated/ppp/users`, a `name:hash` line each, and an update keeps
+them. The passwords are stored hashed, but keep the file to yourself: like a
+password, a hash from it is enough to log in.
 
 ## PPP options
 
