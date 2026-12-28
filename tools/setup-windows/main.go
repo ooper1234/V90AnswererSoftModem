@@ -52,7 +52,7 @@ import (
 
 const (
 	repo       = "https://github.com/ooper1234/V90AnswererSoftModem"
-	helperTag  = "v90-setup-helper:1"
+	helperTag  = "v90-setup-helper:2"
 	probePort  = 39871
 	dockerExe  = `C:\Program Files\Docker\Docker\Docker Desktop.exe`
 	keepFolder = "deploy/generated"
@@ -61,7 +61,7 @@ const (
 // The helper: Docker's own CLI image (with Compose), and what setup.sh
 // uses besides.
 const helperDockerfile = `FROM docker:27.5.1-cli
-RUN apk add --no-cache bash python3 curl iproute2 coreutils gawk grep sed tar \
+RUN apk add --no-cache bash python3 curl iproute2 coreutils gawk grep sed tar openssl \
  && (docker compose version >/dev/null 2>&1 || apk add --no-cache docker-cli-compose)
 `
 
@@ -72,12 +72,13 @@ var version = "dev"
 var commands = map[string]string{
 	"status":    "is it running? recent calls, and how to connect",
 	"logs":      "watch the server work (Ctrl-C stops watching)",
+	"user":      "PPP users: user add NAME, user list, user password NAME, user remove NAME",
 	"restart":   "restart it",
 	"stop":      "stop answering calls",
 	"uninstall": "remove its containers and images (settings stay)",
 }
 
-var commandOrder = []string{"status", "logs", "restart", "stop", "uninstall"}
+var commandOrder = []string{"status", "logs", "user", "restart", "stop", "uninstall"}
 
 var (
 	dryRun bool

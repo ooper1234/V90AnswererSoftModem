@@ -590,17 +590,125 @@ summary() {
         *) row "Callers get" "the internet (PPP)" ;;
     esac
     if [ "$PPP" = n ]; then :
-    elif [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)"
+    elif [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)$(more_users)"
+    elif [ "$(user_count)" != 0 ]; then row "Dial-up login" "$(user_count) user(s) ($CMD user list)"
     else row "Dial-up login" "none (anyone who calls gets online)"; fi
     if can_autoupdate; then row "Automatic updates" "$(onoff "${AUTO_UPDATE:-n}")"; fi
     return 0
+}
+
+# --- PPP users ---------------------------------------------------------------
+
+# Besides the one login setup asks for: a line each, name:hash. The answerer
+# reads the file for every call (scripts/ppp-slirp.py).
+USERS=$GEN/ppp/users
+
+user_count() { if [ -f "$USERS" ]; then grep -c . "$USERS" || true; else echo 0; fi; }
+more_users() { local n; n=$(user_count); [ "$n" = 0 ] || printf ', and %s more user(s)' "$n"; }
+has_user() { [ -f "$USERS" ] && awk -F: -v n="$1" '$1 == n { f = 1 } END { exit !f }' "$USERS"; }
+
+# The crypt(3) hash of a password, which goes in through a pipe so that no
+# list of running programs shows it.
+hash_password() {
+    if command -v openssl >/dev/null 2>&1; then printf '%s\n' "$1" | openssl passwd -6 -stdin
+    else printf '%s' "$1" | python3 -W ignore -c 'import crypt, sys; print(crypt.crypt(sys.stdin.read(), crypt.METHOD_SHA512))' 2>/dev/null
+    fi
+}
+
+# save_user NAME [HASH]: replaces or adds the user, or without HASH removes it.
+# All at once, so that a call never finds half a file.
+save_user() {
+    local new=$USERS.new.$$
+    umask 077
+    { if [ -f "$USERS" ]; then awk -F: -v n="$1" '$1 != n' "$USERS"; fi
+      if [ -n "${2-}" ]; then printf '%s:%s\n' "$1" "$2"; fi; } > "$new"
+    mv -f "$new" "$USERS"
+}
+
+new_password() { # VAR
+    local _p _again
+    while true; do
+        read -r -s -p "  Password for this user (typing is hidden): " _p || no_input; echo
+        if ! [[ $_p =~ ^[^[:cntrl:]]{1,64}$ ]]; then warn "Use 1 to 64 characters."; continue; fi
+        read -r -s -p "  The same again: " _again || no_input; echo
+        [ "$_p" = "$_again" ] && break
+        warn "Those were not the same."
+    done
+    printf -v "$1" '%s' "$_p"
+}
+
+cmd_user() {
+    local what=${1-} name=${2-} pass hash yn
+    need_setup; load_settings
+    case $what in
+        list)
+            [ $# = 1 ] || die "Type: $CMD user list" ;;
+        add|password|remove)
+            [ $# = 2 ] || die "Type: $CMD user $what NAME"
+            [[ $name =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] \
+                || die "Use letters, digits, '.', '_', '@' or '-' in the username."
+            if [ "$PPP_LOGIN" = y ] && [ "$name" = "$PPP_USER" ]; then
+                die "$name is the login chosen in setup. To change it, run $CMD and choose b."
+            fi
+            mkdir -p "$GEN/ppp" 2>/dev/null && [ -w "$GEN/ppp" ] \
+                || die "Cannot write in $GEN/ppp. If it belongs to root: sudo chown -R $(id -un) $GEN/ppp" ;;
+        *) die "Type one of:
+  $CMD user add NAME        a new PPP user (asks for a password)
+  $CMD user password NAME   change a user's password
+  $CMD user remove NAME     remove a user
+  $CMD user list            who can log in" ;;
+    esac
+    case $what in
+        list)
+            if [ "$PPP_LOGIN" = y ]; then row "$PPP_USER" "chosen in setup"; fi
+            if [ -f "$USERS" ]; then cut -d: -f1 "$USERS" | sed 's/^/  /'; fi
+            if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 0 ]; then
+                info "No users: anyone who calls gets online without a login."
+            fi
+            return 0 ;;
+        add)
+            ! has_user "$name" || die "There is a user $name already. New password: $CMD user password $name"
+            if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 0 ]; then
+                info "Now anyone who calls gets online without a login. With a first user,"
+                info "every caller needs a username and password."
+                ask_yes yn "Go on?" y
+                [ "$yn" = y ] || { info "Nothing changed."; return 0; }
+            fi ;;
+        *) has_user "$name" || die "There is no user $name. $CMD user list shows them." ;;
+    esac
+    if [ "$what" = remove ]; then
+        if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 1 ]; then
+            warn "$name is the last user. Without any, anyone who calls gets online without a login."
+            ask_yes yn "Remove it all the same?" n
+            [ "$yn" = y ] || { info "Nothing changed."; return 0; }
+        fi
+        save_user "$name"
+        good "Removed $name. A call that is on now goes on until it ends."
+    else
+        new_password pass
+        hash=$(hash_password "$pass") || hash=
+        [[ $hash == '$6$'* ]] || die "The password could not be stored: install openssl and try again. Nothing was changed."
+        save_user "$name" "$hash"
+        if [ "$what" = add ]; then good "Added $name."; else good "New password for $name."; fi
+    fi
+    [ "$PPP" = y ] || warn "Callers get only the BBS now, so PPP users have no use yet ($CMD changes that)."
+    find_docker
+    # A server started by an older version does not have the folder with the users.
+    if [ "$("${DOCKER[@]}" inspect -f '{{.State.Running}}' v90modem-answerer 2>/dev/null)" != true ]; then
+        info "The server is not running; it counts from the next start."
+    elif "${DOCKER[@]}" exec v90modem-answerer sh -c 'grep -q v90-ppp /proc/mounts && grep -q PPP_USERS_FILE ppp-slirp.py' 2>/dev/null; then
+        info "It counts from the next call on."
+    else
+        warn "The running server is from before there were several users. Run $CMD and"
+        warn "choose a to rebuild it; until then this has no effect."
+    fi
 }
 
 # --- writing the configs ----------------------------------------------------
 
 write_configs() {
     umask 077
-    mkdir -p "$GEN" "$DEPLOY/logs" "$DEPLOY/bbs"
+    mkdir -p "$GEN" "$GEN/ppp" "$DEPLOY/logs" "$DEPLOY/bbs"
     # Something to start from; never over a BBS that is there.
     if [ "$BBS" = y ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
         cp "$ROOT/scripts/example-bbs.py" "$DEPLOY/bbs/my-bbs.py"
@@ -902,6 +1010,9 @@ instructions() {
         step "Set up the dial-up connection on the calling computer"
         if [ "${PPP_LOGIN:-n}" = y ]; then
             info "   Username: $PPP_USER   Password: the one you chose"
+            info "   (another username for each person: $CMD user add NAME)"
+        elif [ "$(user_count)" != 0 ]; then
+            info "   Username and password: as made with $CMD user add NAME."
         else
             info "   Leave the username and password blank."
         fi
@@ -1222,6 +1333,8 @@ usage() {
         "$CMD status" "is it running? recent calls, how to connect" \
         "$CMD status --show-password" "the same, also showing the passwords" \
         "$CMD logs" "watch the server work (Ctrl-C stops watching)" \
+        "$CMD user add NAME" "another PPP user, with a password of their own" \
+        "$CMD user list" "the PPP users (also: password NAME, remove NAME)" \
         "$CMD update" "update to the newest version now" \
         "$CMD autoupdate on|off" "update by itself every night, or not" \
         "$CMD restart" "restart it (also after editing its config files)" \
@@ -1237,6 +1350,7 @@ main() {
         setup|"") cmd_setup ;;
         status) shift; cmd_status "$@" ;;
         update) shift; cmd_update "$@" ;;
+        user) shift; cmd_user "$@" ;;
         finish-update) shift; finish_update "$@" ;;
         back-to-previous)
             find_docker; load_settings; derive_ports; write_configs
@@ -1260,6 +1374,7 @@ main() {
             load_settings
             ! was_fax_only || die "This server was set up for faxes only, and this version is for modems only.
        The fax server is now: $FAX_URL"
+            mkdir -p "$GEN/ppp"     # or Docker makes it, as root
             compose up -d --force-recreate
             echo; good "Restarted. $CMD status shows how it is doing." ;;
         stop)

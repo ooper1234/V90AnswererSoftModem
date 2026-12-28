@@ -200,6 +200,7 @@ Afterwards:
 | `./setup.sh status` | What is running, registrations, recent calls |
 | `./setup.sh status --show-password` | The same, plus the ATA's password |
 | `./setup.sh logs` | Follow the logs |
+| `./setup.sh user add NAME` | Add a PPP user (also `user list`, `user password NAME`, `user remove NAME`) |
 | `./setup.sh update` | Update to the newest version now |
 | `./setup.sh autoupdate on` / `off` | Update by itself every night, or not |
 | `./setup.sh restart` / `stop` | Restart or stop it |
@@ -311,7 +312,7 @@ option on and `0` off.
 | `B103_V42` | off | V.42 on Bell 103 |
 | `V22_V42` | on | `0` turns V.42 off on V.22bis |
 | `ECHO_TAPS` | `256` | Length of the echo canceller |
-| `PPP_USER`, `PPP_PASSWORD` | asked (login) | With SLiRP: the PAP login PPP callers must give; unset means no login |
+| `PPP_USER`, `PPP_PASSWORD` | asked (login) | With SLiRP: the PAP login PPP callers must give; unset means no login, unless there are [users](#several-users) |
 
 ### Command-line options
 
@@ -376,8 +377,24 @@ On the ATA's modem port:
 From Windows, create a **Dial-up** connection on the modem and dial the
 modem number (`*995551000` on a PAP2). No username or password is needed
 with the default SLiRP backend, unless you chose a dial-up login in
-`setup.sh`: then enter that username and password. Set the connection's DNS
-to `10.0.2.3`.
+`setup.sh` or added users: then enter that username and password. Set the
+connection's DNS to `10.0.2.3`.
+
+### Several users
+
+```sh
+./setup.sh user add alice        # asks for alice's password
+./setup.sh user list
+./setup.sh user password alice   # a new password
+./setup.sh user remove alice
+```
+
+A change counts from the next call, without a restart. With at least one user
+(or the login that `setup.sh` asks for, which goes on working) every PPP
+caller has to log in; with none, anyone gets online. The users are in
+`deploy/generated/ppp/users`, a `name:hash` line each, and an update keeps
+them. The passwords are stored hashed, but keep the file to yourself: like a
+password, a hash from it is enough to log in.
 
 To make a modem prefer V.90, add an extra initialisation command such as:
 
@@ -401,9 +418,10 @@ connection with [Multilink PPP](scripts/multilink/README.md).
 - **SLiRP (default):** userspace, no root or kernel PPP needed. Callers get
   `10.0.2.15` and DNS `10.0.2.3`; traffic leaves through the server's own
   internet connection. No login, unless `PPP_USER` and `PPP_PASSWORD` are
-  set in the answerer's environment (`setup.sh` asks): then PPP requires
-  PAP with that username and password, and refuses any other ("Login
-  incorrect").
+  set in the answerer's environment (`setup.sh` asks) or there are users in
+  the file `PPP_USERS_FILE` (default `/etc/v90-ppp/users`; see
+  [Several users](#several-users)): then PPP requires PAP with one of those
+  logins, and refuses any other ("Login incorrect").
 - **Native pppd:** on a host with `/dev/ppp`, leave out `--pppd` and run as
   root with your own addresses (`--local-ip`, `--peer-ip`, `--dns1`).
   `--auth` requires PAP secrets. Set up IP forwarding and NAT yourself.
