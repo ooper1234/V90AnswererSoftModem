@@ -201,6 +201,8 @@ Afterwards:
 | `./setup.sh status --show-password` | The same, plus the ATA's password |
 | `./setup.sh logs` | Follow the logs |
 | `./setup.sh user add NAME` | Add a PPP user (also `user list`, `user password NAME`, `user remove NAME`) |
+| `./setup.sh ppp lan` / `slirp` | Put callers on your local network (pppd), or behind the server (SLiRP) |
+| `./setup.sh apply` | Use what you changed in `deploy/generated/settings.env`, with no questions |
 | `./setup.sh update` | Update to the newest version now |
 | `./setup.sh autoupdate on` / `off` | Update by itself every night, or not |
 | `./setup.sh restart` / `stop` | Restart or stop it |
@@ -458,8 +460,8 @@ read is skipped, and `./setup.sh logs` says so. An update keeps the users.
 Normally callers are hidden behind the server (SLiRP): they reach the internet
 and your network, but nothing can connect to them. For LAN games, say, `setup.sh`
 can put them on your local network instead, each with an address there. Run
-`./setup.sh`, choose b, answer y to "Put callers on your local network?", and
-give a range of free addresses outside your router's DHCP range, like
+`./setup.sh ppp lan` (and `./setup.sh ppp slirp` to go back), and give a range
+of free addresses outside your router's DHCP range, like
 `192.168.1.240-192.168.1.249`. Each caller gets a free one. To give someone
 always the same one, also outside that range if you like:
 
@@ -478,13 +480,25 @@ Good to know:
 - Broadcasts are not passed on, so a game may not show up in a list of LAN
   games. Join by typing the other computer's IP address.
 
+### Recording calls
+
+`setup.sh` asks "Record calls?" (off by default). With y, every call's sound
+goes to `deploy/recordings/`, as three WAV files named after the time it
+started (UTC): both sides together, and `-caller` and `-server` alone. That is
+about 3 MB for each minute. Nothing is deleted by itself, so tidy up now and
+then; with less than 1 GB of disk space left, calls are not recorded.
+
+Many places require you to tell callers that they are recorded. What a caller
+sends, passwords too, can be worked out from a recording, so take care whom you
+give one.
+
 ## PPP options
 
 - **SLiRP (default):** userspace, no root or kernel PPP needed. Callers get
   `10.0.2.15` and DNS `10.0.2.3`; traffic leaves through the server's own
   internet connection. No login, unless `PPP_USER` and `PPP_PASSWORD` are
   set in the answerer's environment (`setup.sh` asks) or there are users in
-  the file `PPP_USERS_FILE` (default `/etc/v90-ppp/users`; see
+  the file `PPP_USERS_FILE` (default `/etc/v90-ppp/users.env`; see
   [Several users](#several-users)): then PPP requires PAP with one of those
   logins, and refuses any other ("Login incorrect").
 - **Native pppd:** on a host with `/dev/ppp`, leave out `--pppd` and run as

@@ -278,6 +278,7 @@ check_disk() {
 compose() {
     local files=(-f "$DEPLOY/compose.yaml")
     if on_lan && [ -f "$DEPLOY/compose.lan.yaml" ]; then files+=(-f "$DEPLOY/compose.lan.yaml"); fi
+    if [ "${RECORD:-n}" = y ] && [ -f "$DEPLOY/compose.record.yaml" ]; then files+=(-f "$DEPLOY/compose.record.yaml"); fi
     "${COMPOSE[@]}" "${files[@]}" --env-file "$GEN/stack.env" "$@"
 }
 
@@ -586,6 +587,14 @@ questions() {
         PPP_LOGIN=${PPP_LOGIN:-n}
     fi
 
+    echo; section "Call recording"
+    info "The server can keep the sound of every call, in deploy/recordings: useful to"
+    info "find out why a call went wrong. It takes about 3 MB for each minute, nothing"
+    info "is deleted by itself, and it stops recording when the disk is nearly full."
+    info "Many places require you to tell callers that they are recorded, and what a"
+    info "caller sends (passwords too) can be worked out from a recording."
+    ask_yes RECORD "Record calls?" "${RECORD:-n}"
+
     if can_autoupdate; then
         echo; section "Automatic updates"
         info "Once a night this machine can look for a newer version of the server and"
@@ -616,8 +625,24 @@ pool_problem() {
     if [ "$here" -ge "$first" ] && [ "$here" -le "$last" ]; then echo "$LAN_IP is this server's own address."; fi
 }
 
-ask_lan() {
+# What keeps callers off the local network with the settings as they are, if
+# anything. Typed by hand they have not been checked yet.
+lan_problem() {
     local problem
+    on_lan || return 0
+    can_lan || { echo "Callers can be on your local network only with a server on Linux."; return; }
+    [ -n "$PPP_LAN_POOL" ] || { echo "PPP_LAN_POOL is empty: it says which free addresses callers get."; return; }
+    problem=$(pool_problem "$PPP_LAN_POOL")
+    if [ -n "$problem" ]; then echo "PPP_LAN_POOL=$PPP_LAN_POOL: $problem"; return; fi
+    if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 0 ]; then echo "Callers on your local network must log in, and there is no user yet."; fi
+}
+check_lan() {
+    local problem; problem=$(lan_problem)
+    [ -z "$problem" ] || die "$problem
+       This asks for what is missing: $CMD ppp lan"
+}
+
+ask_lan() {
     if ! can_lan; then PPP_LAN=n; return 0; fi
     info "Callers can get online in one of two ways:"
     info "  n: through this server, which hides them: they reach the internet and your"
@@ -627,6 +652,12 @@ ask_lan() {
     info "     this server is on your own network (not a rented one)."
     ask_yes PPP_LAN "Put callers on your local network?" "${PPP_LAN:-n}"
     [ "$PPP_LAN" = y ] || return 0
+    ask_pool
+    echo
+}
+
+ask_pool() {
+    local problem
     info "Each caller gets one of a few addresses. Choose free ones, outside those your"
     info "router gives out by itself (its DHCP range)."
     while true; do
@@ -636,7 +667,6 @@ ask_lan() {
         [ -n "$problem" ] || break
         warn "$problem"; PPP_LAN_POOL=
     done
-    echo
 }
 
 onoff() { [ "$1" = y ] && echo on || echo off; }
@@ -678,6 +708,7 @@ summary() {
     elif [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)$(more_users)"
     elif [ "$(user_count)" != 0 ]; then row "Dial-up login" "$(user_count) user(s) ($CMD user list)"
     else row "Dial-up login" "none (anyone who calls gets online)"; fi
+    row "Call recording" "$([ "$RECORD" = y ] && echo "on, in deploy/recordings" || echo off)"
     if can_autoupdate; then row "Automatic updates" "$(onoff "${AUTO_UPDATE:-n}")"; fi
     return 0
 }
@@ -880,6 +911,7 @@ EOF
 write_configs() {
     umask 077
     mkdir -p "$GEN" "$DEPLOY/logs" "$DEPLOY/bbs"
+    if [ "$RECORD" = y ]; then mkdir -p "$DEPLOY/recordings"; fi
     start_users
     # Something to start from; never over a BBS that is there.
     if [ "$BBS" = y ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
@@ -891,7 +923,7 @@ write_configs() {
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS USE_ATA2 ATA2_USER ATA2_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
                  TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS \
-                 PPP_LOGIN PPP_USER PPP_PASSWORD PPP_LAN PPP_LAN_POOL PPP_LAN_DNS SERVICE AUTO_UPDATE; do
+                 PPP_LOGIN PPP_USER PPP_PASSWORD PPP_LAN PPP_LAN_POOL PPP_LAN_DNS SERVICE RECORD AUTO_UPDATE; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
@@ -899,6 +931,7 @@ write_configs() {
     {
         printf 'PACER_PORT=%s\nANSWERER_PORT=%s\n' "$PACER_PORT" "$ANSWERER_PORT"
         if [ "$BBS" = y ]; then echo "CALL_PROGRAM=/opt/v90/answer-call.py"; fi
+        if [ "$RECORD" = y ]; then echo "RECORD_GID=$(stat -c %g "$DEPLOY")"; fi
     } > "$GEN/stack.env"
 
     yes1() { [ "$1" = y ] && echo 1 || echo 0; }
@@ -1034,7 +1067,23 @@ EOF
 
 ; Every call ends up here: answered by the modem through the pacer.
 [modem]
-exten => s,1,Answer()
+EOF
+        if [ "$RECORD" = y ]; then
+            # Both sides together, and each alone. Not with under 1 GB left.
+            cat <<'EOF'
+exten => s,1,Set(FREE=0${FILTER(0-9,${SHELL(df --output=avail -k /recordings | tail -1)})})
+ same => n,Answer()
+ same => n,GotoIf($[${FREE} < 1000000]?full)
+ same => n,Set(REC=/recordings/${STRFTIME(${EPOCH},,%Y-%m-%d_%H-%M-%S)}_${UNIQUEID})
+ same => n,MixMonitor(${REC}.wav,r(${REC}-caller.wav)t(${REC}-server.wav))
+ same => n,Goto(answered)
+ same => n(full),Log(WARNING,Not recording this call: under 1 GB of disk space left)
+ same => n(answered),NoOp()
+EOF
+        else
+            echo 'exten => s,1,Answer()'
+        fi
+        cat <<EOF
  same => n,AudioSocket($UUID,127.0.0.1:$PACER_PORT)
  same => n,Hangup()
 EOF
@@ -1188,7 +1237,21 @@ instructions() {
 }
 
 load_settings() {
-    if [ -f "$SETTINGS" ]; then set -a; . "$SETTINGS"; set +a; fi
+    if [ -f "$SETTINGS" ]; then
+        bash -n "$SETTINGS" 2>/dev/null || die "$SETTINGS has a mistake in it:
+$(bash -n "$SETTINGS" 2>&1 | head -2 || true)"
+        set -a; . "$SETTINGS"; set +a
+    fi
+    # Typed by hand, yes and no come in many ways.
+    local v
+    for v in USE_ATA USE_ATA2 USE_TRUNK TRUNK_REGISTER TRUNK_SRTP X2 K56 PCM_UP QC V8BIS PPP_LOGIN PPP_LAN RECORD AUTO_UPDATE; do
+        case ${!v-} in
+            [Yy]|[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]|1) printf -v "$v" y ;;
+            [Nn]|[Nn][Oo]|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|0) printf -v "$v" n ;;
+            '') ;;
+            *) die "$v=${!v} in $SETTINGS: it can be y or n." ;;
+        esac
+    done
     # Answers that older versions of this script did not save.
     if [ -z "${TRUNK_SRTP:-}" ]; then   # SignalWire encrypts the audio
         case ${TRUNK_HOST:-} in *signalwire*) TRUNK_SRTP=y ;; *) TRUNK_SRTP=n ;; esac
@@ -1200,7 +1263,7 @@ load_settings() {
     : "${PPP_LAN:=n}" "${PPP_LAN_POOL:=}" "${PPP_LAN_DNS:=1.1.1.1}"
     # A server set up before there was a BBS stays as it was: PPP only.
     if [ -z "${SERVICE:-}" ] && [ -f "$SETTINGS" ]; then SERVICE=ppp; fi
-    : "${AUTO_UPDATE:=}"
+    : "${RECORD:=n}" "${AUTO_UPDATE:=}"
     service_flags
 }
 
@@ -1405,6 +1468,8 @@ cmd_setup() {
         info "a) Keep these settings: rebuild and start, with no questions"
         info "b) Change settings: go through the questions again (your saved answers are"
         info "   the suggestions, so Enter keeps each one)"
+        info "Shorter ways: $CMD ppp lan or $CMD ppp slirp for how callers"
+        info "get online; $CMD apply after editing settings.env yourself."
         local k; ask_choice k "Type a or b" a a b
         [ "$k" = a ] && again=y
         echo
@@ -1434,6 +1499,8 @@ cmd_setup() {
         local problem; problem=$(ports_problem || true)
         [ -z "$problem" ] || die "$problem
        Run $CMD again and choose b to pick other ports."
+        (umask 077; start_users)
+        check_lan
     fi
 
     STAGE="saving the settings"
@@ -1468,6 +1535,91 @@ cmd_setup() {
     instructions
 }
 
+# Use the settings as they are now, without questions or a build.
+apply_settings() {
+    local n yn image=v90modem-answerer
+    "${DOCKER[@]}" image inspect "$image" >/dev/null 2>&1 || die "The server has not been built yet: run $CMD and choose a."
+    n=$(calls_now || true)
+    if [ -n "$n" ] && [ "$n" != 0 ]; then
+        warn "There is a call on now, and this ends it."
+        ask_yes yn "Go on?" n
+        [ "$yn" = y ] || { info "Nothing changed on the running server."; exit 0; }
+    fi
+    kernel_ppp
+    STAGE="saving the settings"
+    write_configs
+    if on_lan && ! "${DOCKER[@]}" run --rm --network none --entrypoint test "$image" -f /opt/v90/ppp-lan.py; then
+        info "The running version is too old for this, so the new one is built first."
+        STAGE="building"
+        compose build || die "The build failed (see the messages above)."
+    fi
+    STAGE="starting"
+    compose up -d --force-recreate --no-build || die "The server would not start (see the messages above, or $CMD logs)."
+    wait_ready || warn "Asterisk is slow to start."
+    sleep 3
+    STAGE=done
+    check || warn "Something above needs a look. $CMD logs shows what each part is doing."
+}
+
+cmd_apply() {
+    [ $# = 0 ] || die "Type: $CMD apply"
+    find_docker; need_setup; load_settings; derive_ports
+    ! was_fax_only || die "This server was set up for faxes only. Run $CMD."
+    (umask 077; start_users)
+    check_lan
+    summary; echo
+    apply_settings
+    apply_autoupdate
+    echo; good "The settings in deploy/generated/settings.env are in use."
+}
+
+ppp_now() {
+    if [ "$PPP" != y ]; then row "PPP" "off (callers get only the BBS)"
+    elif on_lan; then row "PPP" "lan: on your local network, through pppd ($PPP_LAN_POOL)"
+    else row "PPP" "slirp: hidden behind this server"; fi
+}
+
+cmd_ppp() {
+    local what=${1-} name pass hash problem
+    need_setup; load_settings
+    case $what in
+        lan) [ $# -le 2 ] || die "Type: $CMD ppp lan, or $CMD ppp lan FIRST-LAST" ;;
+        slirp) [ $# = 1 ] || die "Type: $CMD ppp slirp" ;;
+        "") ppp_now
+            echo
+            info "$CMD ppp lan     callers on your local network (pppd): LAN games, multilink"
+            info "$CMD ppp slirp   callers hidden behind this server (SLiRP): the simple way"
+            return 0 ;;
+        *) die "Type $CMD ppp lan, or $CMD ppp slirp." ;;
+    esac
+    ! was_fax_only || die "This server was set up for faxes only. Run $CMD."
+    [ "$PPP" = y ] || die "Callers get only the BBS now, not the internet. Run $CMD and choose b to change that."
+    find_docker; derive_ports
+    (umask 077; start_users)
+    if [ "$what" = slirp ]; then PPP_LAN=n
+    else
+        can_lan || die "This needs a server on Linux, on your own network."
+        PPP_LAN=y
+        if [ $# = 2 ]; then
+            problem=$(pool_problem "$2"); [ -z "$problem" ] || die "$2: $problem"
+            PPP_LAN_POOL=$2
+        else ask_pool; fi
+        if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 0 ]; then
+            echo
+            info "Callers must log in to be on your network. Choose the first login"
+            info "(more later: $CMD user add NAME)."
+            ask_check name "Username" dialup '^[A-Za-z0-9_.@-]{1,64}$' "Use letters, digits, '.', '_', '@' or '-' in the username."
+            new_password pass
+            hash=$(hash_password "$pass") || hash=
+            [[ $hash == '$6$'* ]] || die "The password could not be stored: install openssl and try again. Nothing was changed."
+            (save_user "$name" "$hash")
+        fi
+    fi
+    echo
+    apply_settings
+    echo; ppp_now
+}
+
 cmd_status() {
     find_docker; need_setup; load_settings
     derive_ports
@@ -1500,6 +1652,8 @@ usage() {
         "$CMD logs" "watch the server work (Ctrl-C stops watching)" \
         "$CMD user add NAME" "another PPP user, with a password of their own" \
         "$CMD user list" "the PPP users ($CMD user shows the rest)" \
+        "$CMD ppp lan|slirp" "callers on your local network, or hidden" \
+        "$CMD apply" "use what you changed in settings.env" \
         "$CMD update" "update to the newest version now" \
         "$CMD autoupdate on|off" "update by itself every night, or not" \
         "$CMD restart" "restart it (also after editing its config files)" \
@@ -1516,6 +1670,8 @@ main() {
         status) shift; cmd_status "$@" ;;
         update) shift; cmd_update "$@" ;;
         user) shift; cmd_user "$@" ;;
+        ppp) shift; cmd_ppp "$@" ;;
+        apply) shift; cmd_apply "$@" ;;
         finish-update) shift; finish_update "$@" ;;
         back-to-previous)
             find_docker; load_settings; derive_ports; write_configs

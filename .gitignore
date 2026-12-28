@@ -18,6 +18,7 @@ scripts/multilink/client.json
 *.orig
 /deploy/generated/
 /deploy/logs/
+/deploy/recordings/
 
 # Local BinModem copies
 /third_party/BinModem55/

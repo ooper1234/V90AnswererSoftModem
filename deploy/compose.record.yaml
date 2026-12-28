@@ -1,0 +1,11 @@
+# Added by setup.sh when calls are recorded: Asterisk writes them to
+# deploy/recordings. The folder is Asterisk's to write in and, through its
+# group, yours to read and tidy up; nobody else gets in.
+services:
+  asterisk:
+    volumes:
+      - ./recordings:/recordings
+    command:
+      - sh
+      - -c
+      - "chown asterisk:${RECORD_GID:-0} /recordings; chmod 2770 /recordings; exec asterisk -f -U asterisk -G asterisk -vvv"
