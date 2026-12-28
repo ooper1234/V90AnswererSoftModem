@@ -49,7 +49,9 @@ if want_login:
     fd, part = tempfile.mkstemp(dir=home)       # two calls may be here at once
     with os.fdopen(fd, "w") as f:
         for name, secret, _ in logins:
-            f.write(f"{ppp_users.quoted(name)} * {ppp_users.quoted(secret)} *\n")
+            # No address after the password: SLiRP takes a "*" there for a
+            # computer's name, and takes the caller's address away again.
+            f.write(f"{ppp_users.quoted(name)} * {ppp_users.quoted(secret)}\n")
     os.replace(part, secrets)
     os.environ["HOME"] = str(home)
     args += ["+pap", "auth"]

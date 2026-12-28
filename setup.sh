@@ -354,6 +354,22 @@ questions() {
         ask_secret ATA_PASS "SIP password for the ATA"
         ask_check MODEM_NUMBER "Number the modem dials" "${MODEM_NUMBER:-5551000}" '^[0-9]{1,20}$' \
             "The number must be digits only."
+        echo
+        info "A second line lets two modems call at the same time. One computer can join"
+        info "both calls into one faster connection (multilink); for that, also put callers"
+        info "on your local network when asked further on. A PAP2 has two phone sockets."
+        ask_yes USE_ATA2 "Add a second local line?" "${USE_ATA2:-n}"
+        ATA2_PASS_MADE=n
+        if [ "$USE_ATA2" = y ]; then
+            while true; do
+                ask_check ATA2_USER "SIP username for the second line" "${ATA2_USER:-modem2}" '^[A-Za-z0-9_.-]{1,32}$' \
+                    "Use letters, digits, '.', '_' or '-' in the username."
+                [ "$ATA2_USER" = "$ATA_USER" ] || break
+                warn "Each line needs a username of its own."; ATA2_USER=
+            done
+            [ -z "${ATA2_PASS:-}" ] && ATA2_PASS_MADE=y
+            ask_secret ATA2_PASS "SIP password for the second line"
+        fi
     fi
 
     echo; section "This server's place on your network"
@@ -642,7 +658,7 @@ row() { printf '  %-20s %s\n' "$1" "$2"; }
 summary() {
     echo; bold "Your settings"
     row "This server" "$LAN_IP (local network $LAN_NET)"
-    if [ "$USE_ATA" = y ]; then row "Local ATA" "logs in as $ATA_USER; the modem dials $MODEM_NUMBER"
+    if [ "$USE_ATA" = y ]; then row "Local ATA" "logs in as $ATA_USER$([ "$USE_ATA2" != y ] || echo " and $ATA2_USER"); the modem dials $MODEM_NUMBER"
     else row "Local ATA" "none"; fi
     if [ "$USE_TRUNK" = y ]; then
         row "SIP provider" "$TRUNK_USER at $TRUNK_HOST"
@@ -825,6 +841,42 @@ Only with callers on your local network:
 
 # --- writing the configs ----------------------------------------------------
 
+# A SIP login for pjsip.conf: ata_login USER PASSWORD
+ata_login() {
+    cat <<EOF
+
+; An ATA line: u-law only, from your local network only.
+[$1-auth]
+type=auth
+auth_type=userpass
+username=$1
+password=$2
+
+[$1]
+type=aor
+max_contacts=1
+remove_existing=yes
+qualify_frequency=30
+
+[$1]
+type=endpoint
+transport=transport-udp
+context=from-ata
+disallow=all
+allow=ulaw
+auth=$1-auth
+aors=$1
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+rewrite_contact=yes
+ice_support=no
+timers=no
+deny=0.0.0.0/0.0.0.0
+permit=$LAN_NET
+EOF
+}
+
 write_configs() {
     umask 077
     mkdir -p "$GEN" "$DEPLOY/logs" "$DEPLOY/bbs"
@@ -837,7 +889,7 @@ write_configs() {
 
     # Saved answers, for the next run.
     {
-        for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
+        for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS USE_ATA2 ATA2_USER ATA2_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
                  TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS \
                  PPP_LOGIN PPP_USER PPP_PASSWORD PPP_LAN PPP_LAN_POOL PPP_LAN_DNS SERVICE AUTO_UPDATE; do
             printf '%s=%q\n' "$v" "${!v-}"
@@ -907,38 +959,8 @@ EOF
             printf 'external_media_address=%s\nexternal_signaling_address=%s\nexternal_signaling_port=%s\n' "$PUBLIC_IP" "$PUBLIC_IP" "$SIP_PORT"
         fi
         if [ "$USE_ATA" = y ]; then
-            cat <<EOF
-
-; The ATA: u-law only, from your local network only.
-[$ATA_USER-auth]
-type=auth
-auth_type=userpass
-username=$ATA_USER
-password=$ATA_PASS
-
-[$ATA_USER]
-type=aor
-max_contacts=1
-remove_existing=yes
-qualify_frequency=30
-
-[$ATA_USER]
-type=endpoint
-transport=transport-udp
-context=from-ata
-disallow=all
-allow=ulaw
-auth=$ATA_USER-auth
-aors=$ATA_USER
-direct_media=no
-rtp_symmetric=yes
-force_rport=yes
-rewrite_contact=yes
-ice_support=no
-timers=no
-deny=0.0.0.0/0.0.0.0
-permit=$LAN_NET
-EOF
+            ata_login "$ATA_USER" "$ATA_PASS"
+            if [ "$USE_ATA2" = y ]; then ata_login "$ATA2_USER" "$ATA2_PASS"; fi
         fi
         if [ "$USE_TRUNK" = y ]; then
             local host=${TRUNK_HOST%%:*}
@@ -1102,10 +1124,19 @@ instructions() {
         else
             ata_row "Password" "the one you chose ($CMD status --show-password shows it)"
         fi
+        if [ "$USE_ATA2" = y ]; then
+            ata_row "Second line: User ID" "$ATA2_USER (the rest is the same)"
+            if [ "${ATA2_PASS_MADE:-n}" = y ] && [ "$when" != again ]; then
+                ata_row "             Password" "$ATA2_PASS   <- made up for you: write it down"
+            else
+                ata_row "             Password" "the one you chose"
+            fi
+        fi
         ata_row "Codec" "G.711 u-law only"
         ata_row "Jitter buffer" "small and fixed"
         info "   and turn OFF silence suppression, echo cancellation and echo suppression."
         info "   Then the modem dials $MODEM_NUMBER (on a PAP2: *99$MODEM_NUMBER)."
+        if [ "$USE_ATA2" = y ]; then info "   Both lines dial the same number."; fi
     fi
     if [ "${USE_TRUNK:-n}" = y ]; then
         step "Let calls in through your router"
@@ -1142,6 +1173,7 @@ instructions() {
         fi
         info "   DNS server: $(if on_lan; then echo "$PPP_LAN_DNS"; else echo 10.0.2.3; fi)"
         if on_lan; then
+            info "   Two modems on one computer can share a connection: turn on multilink there."
             info "   Each caller gets one of the addresses $PPP_LAN_POOL. To give"
             info "   someone always the same one: $CMD user address NAME ADDRESS."
         fi
@@ -1164,6 +1196,7 @@ load_settings() {
     : "${PUBLIC_IP:=}" "${TRUNK_PROVIDER:=}" "${TRUNK_REGISTER:=y}"
     : "${X2:=y}" "${K56:=n}" "${PCM_UP:=y}" "${QC:=y}" "${V8BIS:=n}"
     : "${PPP_LOGIN:=n}" "${PPP_USER:=}" "${PPP_PASSWORD:=}"
+    : "${USE_ATA2:=n}" "${ATA2_USER:=}" "${ATA2_PASS:=}"
     : "${PPP_LAN:=n}" "${PPP_LAN_POOL:=}" "${PPP_LAN_DNS:=1.1.1.1}"
     # A server set up before there was a BBS stays as it was: PPP only.
     if [ -z "${SERVICE:-}" ] && [ -f "$SETTINGS" ]; then SERVICE=ppp; fi
@@ -1450,6 +1483,7 @@ cmd_status() {
     if [ "${1-}" = --show-password ]; then
         echo; bold "Passwords"
         if [ "${USE_ATA:-n}" = y ]; then row "ATA password" "$ATA_PASS"; fi
+        if [ "${USE_ATA:-n}" = y ] && [ "$USE_ATA2" = y ]; then row "Second line" "$ATA2_PASS"; fi
         if [ "$PPP" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
         if [ "${USE_ATA:-n}" != y ] && [ "${PPP_LOGIN:-n}" != y ]; then info "(no passwords to show)"; fi
     fi

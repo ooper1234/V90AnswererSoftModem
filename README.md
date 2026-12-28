@@ -394,8 +394,24 @@ To greet those callers with a BBS of your own, choose it in `setup.sh` and see
 [Make your own BBS](docs/make-a-bbs.md).
 
 Several modems can call at once: each call runs in its own process with its
-own training, error correction and PPP. Two modems can share one Windows
-connection with [Multilink PPP](scripts/multilink/README.md).
+own training, error correction and PPP.
+
+### Two modems as one connection (multilink)
+
+Two modems on one computer can share a connection that is up to twice as fast.
+At home:
+
+1. Run `./setup.sh`, choose b, and answer y to "Add a second local line?". Each
+   line gets its own SIP login; a two-line ATA such as the PAP2 takes both.
+2. Answer y to "Put callers on your local network?" as well (see
+   [below](#callers-on-your-local-network)): SLiRP cannot join calls.
+3. On the computer, turn on multilink for both modems and dial the same number
+   with the same PPP username on each. In Windows, tick both modems in the
+   connection's properties and "All devices call the same numbers".
+
+The two calls then get one address between them. If one drops, the other goes
+on. (The [older separate backend](scripts/multilink/README.md) does this
+without the local network.)
 
 ### Several users
 

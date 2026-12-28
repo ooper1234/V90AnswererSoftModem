@@ -14,6 +14,9 @@ users file (ppp_users.py). The server answers for it on the network (proxy
 ARP), so the caller is reached like any computer there. Broadcasts are not
 passed on. A login is always required: this is the local network.
 
+Calls from one computer with the same login that ask for Multilink PPP become
+one connection, with one address.
+
 It needs /dev/ppp and the right to change the network (deploy/compose.lan.yaml).
 pppd also runs this file, as /etc/ppp/ip-pre-up, before a caller's address is
 used: a user with an address of their own who calls again takes it over from
@@ -153,6 +156,7 @@ def main():
         "pppd", "notty", "nodetach", "local", "silent",
         "auth", "require-pap", "papcrypt", "name", service,
         "noipdefault", "nodefaultroute", "proxyarp", "noipv6", "noccp", "novj",
+        "multilink",
         "ifname", f"v90ppp{number}", f"{here}:{remote}", "ms-dns", dns,
         "lcp-max-configure", "120", "lcp-restart", "5", "ipcp-restart", "5",
         "lcp-echo-interval", "30", "lcp-echo-failure", "6",
