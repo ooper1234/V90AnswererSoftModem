@@ -71,6 +71,8 @@ line.
 | V.32bis / V.32 | 14 400 / 9 600 | V.8, or a legacy caller's AA tone | Live-tested |
 | V.22bis / V.22 | 2 400 / 1 200 | V.8, or the legacy probe | Live-tested |
 | V.23 | 1 200 / 75 (or reversed) | V.8, `--v23`, or last in the legacy probe | Connects; PPP untested |
+| Bell 212A | 1 200 / 1 200 | legacy probe (2225 Hz mark) | Simulation-tested |
+| Bell 202 | 1 200, one way at a time | caller's steady 1200 Hz mark, or its first words after the 2225 Hz tone, in the legacy probe; last resort after V.23; or `--b202` | Simulation-tested; see below |
 | Bell 103 | 300 / 300 | legacy probe (2225 Hz mark) | Connects |
 | V.21 | 300 / 300 | legacy probe (1650 Hz mark) | Simulation-tested |
 | U.S. Robotics HST | 14 400 / 450 (or 300) | caller's back channel heard during the legacy probe | Simulation-tested; see below |
@@ -81,16 +83,26 @@ MNP error correction, with 256-octet frames that shrink on a noisy line.
 
 **Legacy probe.** A caller that does not answer V.8 still hears the answer
 tone. After it the server tries, in turn: V.32 (if the caller sent AA),
-V.22bis (5 s), a Bell 103 mark (3 s), a V.21 mark (3 s), then V.23. A
-caller's own tone at any point (Bell 103's 1270 Hz, V.21's 980 Hz, V.22's
-1200 Hz or HST's back channel near 375 Hz) selects its mode straight away.
+V.22bis (5 s), V.32 again with its own opening signal (4 s), the Bell mark
+for 103 and 212A (3 s), a V.21 mark (3 s), then V.23. A caller's own signal
+(Bell 103's 1270 Hz, Bell 212A's scrambled marks, V.21's 980 Hz, V.22's
+1200 Hz or HST's back channel near 375 Hz) selects its mode straight away. A
+plain 1200 Hz tone held for 4 s is a Bell 202 caller.
 
 **HST** comes from BinModem, which rebuilt it from a Courier V.Everything's
 firmware. Its training and pulse shapes are not the Courier's, so a real
 U.S. Robotics Courier may not connect; BinModem dialling with `AT+MS=HST`
 does. HST 16 800 and 4 800 are not implemented.
 
-**Not supported:** B212, B202
+**Bell 202** is half duplex: both ends use the same tones, so each sends only
+while the other is quiet, and the server waits for the caller to drop its
+carrier before it answers. A caller that keeps its carrier on hears nothing.
+A caller that waits in silence for the 2225 Hz tone and then for something to
+do (BinModem's `AT+MS=B202`) is heard when it sends in the 3 s of quiet after
+that tone, about 21 s into the call; if it sends nothing, the server speaks
+first about 35 s in, once V.21 and V.23 have gone unanswered. `--b202` answers
+in Bell 202 only, at once. There is no error correction, and the
+optional 387 Hz reverse channel is not implemented.
 
 ## Faxes
 
@@ -273,6 +285,10 @@ It keeps these files in `deploy/generated/`:
 To change a modem option that setup.sh does not ask about, edit
 `deploy/generated/answerer.env` and run `./setup.sh restart`. Running
 `./setup.sh` again rewrites that file, so set those options again after it.
+
+`deploy/` also has examples of `settings.env`, `answerer.env` and `stack.env`,
+with every option commented out and no real passwords, for setting the server
+up by hand.
 
 ### Modem options
 

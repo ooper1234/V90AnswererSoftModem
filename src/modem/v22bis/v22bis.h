@@ -71,6 +71,7 @@ typedef struct {
     void *status_user_data;
     sm_log_t log;
     int negotiated_bit_rate;
+    bool bell212a;           /* answering as a Bell 212A, see below */
 
     /* --- receive --- */
     struct {
@@ -146,6 +147,11 @@ void v22bis_init(v22bis_state_t *s, bool calling_party, int bit_rate,
                  v22bis_put_bit_fn put_bit, void *put_bit_user_data,
                  v22bis_status_fn status_handler, void *status_user_data);
 void v22bis_restart(v22bis_state_t *s);
+/* Restart as an answering Bell 212A: silent (the caller of this function sends
+   the 2225 Hz answer tone) until 270 ms of the calling modem's scrambled
+   marks, then 774 ms of scrambled marks and data mode at 1200 bit/s. There is
+   no unscrambled-ones stage and no S1. v22bis_restart() ends it. */
+void v22bis_restart_bell212a(v22bis_state_t *s);
 void v22bis_set_bit_rate(v22bis_state_t *s, int bit_rate);
 void v22bis_rx_restart(v22bis_state_t *s);
 void v22bis_rx_set_signal_cutoff(v22bis_state_t *s, float cutoff);

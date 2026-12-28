@@ -222,6 +222,12 @@ impl Bell103Tx {
         self.pending.len()
     }
 
+    /// One sample of a plain tone, carrying the phase on from the data.
+    pub(crate) fn tone(&mut self, hz: f64) -> f64 {
+        self.phase = (self.phase + hz / self.fs).fract();
+        (self.phase * std::f64::consts::TAU).cos()
+    }
+
     pub fn next_sample(&mut self) -> f64 {
         if !self.transmitting {
             return 0.0;

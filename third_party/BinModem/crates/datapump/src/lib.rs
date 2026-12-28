@@ -7,6 +7,7 @@
 pub mod hst;
 pub mod k56;
 pub mod bell103;
+pub mod bell202;
 pub mod prof;
 pub mod framing;
 pub mod v17;

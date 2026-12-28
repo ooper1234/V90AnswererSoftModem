@@ -3134,6 +3134,8 @@ type PutBitFn = Option<unsafe extern "C" fn(*mut c_void, c_int)>;
 
 enum Stage {
     V23(Box<datapump::v23::Modem>),
+    /// Bell 202, half duplex.
+    B202(Box<datapump::bell202::Modem>),
     /// U.S. Robotics HST (ported from BinModem): MNP error control inside,
     /// so it trades octets, carried to and from C as async characters.
     Hst(Box<HstEnd>),
@@ -4039,7 +4041,7 @@ fn start_error_control(&mut self) {
             // Never stepped: falling out of V.8 switches `bm_step` to the
             // resampled path from the next sample (the V34 arm runs there),
             // and Done is silence by definition.
-            Stage::V23(_) | Stage::Hst(_) | Stage::V32(_) | Stage::V34(_) | Stage::Done => 0.0,
+            Stage::V23(_) | Stage::B202(_) | Stage::Hst(_) | Stage::V32(_) | Stage::V34(_) | Stage::Done => 0.0,
         };
 
         // The filter the tracker has committed since the last sample, in the
@@ -4275,6 +4277,7 @@ fn start_error_control(&mut self) {
     fn phase_from_stage(&mut self) {
         let src: &[u8] = match &self.stage {
             Stage::V23(m) => m.phase().as_bytes(),
+            Stage::B202(m) => m.phase().as_bytes(),
             Stage::Hst(m) => m.phase().as_bytes(),
             Stage::V8(m) => m.phase().as_bytes(),
             Stage::V32(m) => m.phase().as_bytes(),
@@ -4344,7 +4347,7 @@ fn start_error_control(&mut self) {
                     Some(_) => b"V.42 negotiating",
                     None => l[4],
                 }
-            } else if matches!(self.stage,Stage::V23(_) | Stage::Hst(_)) {
+            } else if matches!(self.stage,Stage::V23(_) | Stage::B202(_) | Stage::Hst(_)) {
                 return self.phase_from_stage();
             } else if matches!(self.stage, Stage::V32(_)) {
                 match self.ec.as_ref() {
@@ -4371,6 +4374,7 @@ fn start_error_control(&mut self) {
             }
         } else { match &self.stage {
             Stage::V23(m) => m.phase().as_bytes(),
+            Stage::B202(m) => m.phase().as_bytes(),
             Stage::Hst(m) => m.phase().as_bytes(),
             Stage::V8(m) => m.phase().as_bytes(),
             Stage::V32(m) => m.phase().as_bytes(),
@@ -4488,6 +4492,18 @@ pub extern "C" fn bm_create_v21(answer:c_int,
     let mut end=Answerer::new(answer!=0,false,false,get_bit,get_ud,put_bit,put_ud);
     end.start_v23(false);
     end.stage=Stage::V23(Box::new(datapump::v23::Modem::new_v21(answer!=0,LINE_FS)));
+    Box::into_raw(Box::new(end))
+}
+
+/// Bell 202, 1200 bit/s half duplex. `answer_tone` starts with silence and the
+/// 2225 Hz answer tone; without it the caller has been heard already.
+#[unsafe(no_mangle)]
+pub extern "C" fn bm_create_b202(answer:c_int,answer_tone:c_int,
+    get_bit:GetBitFn,get_ud:*mut c_void,put_bit:PutBitFn,put_ud:*mut c_void,
+)->*mut Answerer {
+    let mut end=Answerer::new(answer!=0,false,false,get_bit,get_ud,put_bit,put_ud);
+    end.start_v23(false);
+    end.stage=Stage::B202(Box::new(datapump::bell202::Modem::new(answer_tone!=0,LINE_FS)));
     Box::into_raw(Box::new(end))
 }
 
@@ -4686,6 +4702,22 @@ impl Answerer {
             // The session's carriers are at unit scale. At 0.3 HST went out at
             // -7.3 dBm0 on 2026-11-28's live calls; 0.22 is -2.7 dB, about -10.
             return (out*0.22*32768.0).clamp(-32768.0,32767.0) as c_int;
+        }
+        if let Stage::B202(m)=&mut self.stage {
+            self.samples+=1;
+            let out=m.step(input as f64/32768.0);
+            (self.rate_tx,self.rate_rx)=(1200,1200);
+            self.physical_connected=m.connected();
+            self.status=if m.connected(){BM_CONNECTED}else{BM_RUNNING};
+            for bit in m.take_bits() {
+                self.rx_total+=1;
+                if let Some(f)=self.put_bit {unsafe{f(self.put_ud,bit as c_int)};}
+            }
+            while m.wants_bit() {
+                let bit=self.get_bit.map(|f|unsafe{f(self.get_ud)}).unwrap_or(1);
+                m.push_bit(bit!=0);
+            }
+            return (out*32768.0).clamp(-32768.0,32767.0) as c_int;
         }
         if let Stage::V23(m)=&mut self.stage {
             self.samples+=1;
@@ -4911,7 +4943,7 @@ fn lapm_trace_window() -> Option<(u64, u64)> {
 #[unsafe(no_mangle)]
 pub extern "C" fn bm_service(a: *mut Answerer) {
     let a = unsafe { &mut *a };
-    if matches!(a.stage,Stage::V23(_)) {return;}
+    if matches!(a.stage,Stage::V23(_) | Stage::B202(_)) {return;}
     if let Stage::V32(modem) = &mut a.stage {
         if a.v32_logged_phase != modem.phase() {
             a.v32_logged_phase = modem.phase().to_owned();
@@ -5334,6 +5366,7 @@ pub extern "C" fn bm_pending(a: *mut Answerer) -> c_int {
     let a = unsafe { &*a };
     match &a.stage {
         Stage::V23(m) => m.pending_bits() as c_int,
+        Stage::B202(m) => m.pending_bits() as c_int,
         Stage::Hst(m) => m.backlog() as c_int * 10,
         Stage::V32(m) => m.pending_bits() as c_int,
         Stage::V34(m) => m.pending_bits() as c_int,
@@ -5352,6 +5385,7 @@ pub extern "C" fn bm_flush_rx(a: *mut Answerer) {
     if a.ec.is_none() {
         match &mut a.stage {
             Stage::V23(m) => { let _ = m.take_bits(); }
+            Stage::B202(m) => { let _ = m.take_bits(); }
             Stage::Hst(m) => { m.up.clear(); }
             Stage::V32(m) => { let _ = m.take_bits(); }
             Stage::V34(m) => { let _ = m.take_bits(); }
@@ -5653,6 +5687,8 @@ pub extern "C" fn bm_carrier(a: *mut Answerer) -> c_int {
     let a = unsafe { &*a };
     match &a.stage {
         Stage::V23(m) => m.connected() as c_int,
+        // Half duplex: silence is the other end's turn, not a lost call.
+        Stage::B202(m) => m.connected() as c_int,
         Stage::Hst(m) => m.connected as c_int,
         Stage::V32(m) => m.carrier() as c_int,
         Stage::V34(m) => m.carrier() as c_int,
@@ -8432,6 +8468,7 @@ mod k56_capture_replay {
             Stage::V34(m) => format!("V34 {}", m.phase()),
             Stage::V32(m) => format!("V32 {}", m.phase()),
             Stage::V23(m) => format!("V23 {}", m.phase()),
+            Stage::B202(m) => format!("B202 {}", m.phase()),
             Stage::Hst(m) => format!("HST {}", m.phase()),
             Stage::V90(m) => format!("V90 {} k56={}", m.phase(), m.is_k56()),
             Stage::Done => "Done".to_string(),

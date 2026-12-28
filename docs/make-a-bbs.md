@@ -7,7 +7,7 @@ give to an AI.
 
 ## Turn it on
 
-Run `./setup.sh` (or `install.sh`, if you have not installed yet) and choose what
+Run `./setup.sh` (or the installer from the Releases page, if you have not installed yet) and choose what
 modem callers get:
 
 | Choice | A caller gets |

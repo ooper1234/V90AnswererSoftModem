@@ -160,6 +160,20 @@ Both TX band = opposite carrier. All parameters identical in DSP otherwise.
 ## 13. Values needing one final check against ITU-T V.22bis text during gold stage
 
 - Exact "-13 dBm0" transmit spectrum mask.
-- Annex A (Bell 212A compat) timing.
 - The precise guard-tone power offsets (550 Hz: sig-1 dB, guard sig-3 dB;
   1800 Hz: sig-0.55 dB, guard sig-6 dB — `[REF]`, to be confirmed).
+## 14. Answering a Bell 212A caller
+
+Same carriers, symbol rate, phase coding and scrambler; a different start-up.
+Source: Silicon Systems 1992 Communications Products databook, "SSI 73K212A
+High Speed Connect Sequence" (1-283) and "73K212 & 73K222 Answer Handshake
+Sequence" (1-288).
+
+1. Answerer: 2225 Hz. There are no unscrambled ones and there is no S1.
+2. Caller, 0.6 to 0.8 s later: scrambled marks on 1200 Hz.
+3. Answerer, after 231 to 308 ms of them (here 270 ms): scrambled marks on
+   2400 Hz for 774 ms, then data.
+
+`v22bis_restart_bell212a()` does 2 and 3 while the call sends the tone. The
+databook does not say whether a 212A inverts after 64 scrambled ones as V.22
+does. It is kept: the two differ only after 64 ones in a row on the line.

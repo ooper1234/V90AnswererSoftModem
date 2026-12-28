@@ -62,6 +62,12 @@ bm_answerer *bm_create_bell103(int answer,
 bm_answerer *bm_create_v21(int answer,
                          bm_get_bit_fn get_bit, void *get_ud,
                          bm_put_bit_fn put_bit, void *put_ud);
+/* Bell 202, 1200 bit/s half duplex: it sends only while the far end is
+   quiet, and an idle line is silent. get_bit's idle ones are not sent.
+   answer_tone=1 begins with silence and the 2225 Hz answer tone. */
+bm_answerer *bm_create_b202(int answer, int answer_tone,
+                         bm_get_bit_fn get_bit, void *get_ud,
+                         bm_put_bit_fn put_bit, void *put_ud);
 /* U.S. Robotics HST (MNP inside), async characters both ways. The answerer
    holds the forward channel from the start. */
 bm_answerer *bm_create_hst(int answer,

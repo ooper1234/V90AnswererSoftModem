@@ -51,6 +51,7 @@ typedef struct {
     int echo_data;                  /* loop data back instead of using pppd */
     int use_v8;                     /* run V.8 negotiation first */
     int v23_mode;                  /* 0=off, 1=1200/75, 2=75/1200 */
+    int b202;                       /* dedicated Bell 202, half duplex */
     int v32_max_rate;               /* dedicated V.32: 9600; V.32bis: 14400 */
     int use_v34;                    /* offer V.34 in V.8 (opt-in; the V.34
                                        receive data path is not finished yet) */
@@ -96,9 +97,17 @@ typedef struct {
     long bm_nocarrier;              /* samples since the far end's carrier */
     sm_legacy_detect_t legacy_detector;
     int legacy_probe;              /* 1: V.22, 2: Bell mark, 3: V.21 mark,
-                                      4: V.32 AC probe, 0: disabled */
+                                      4: V.32 AC probe, 5: quiet, for a
+                                      Bell 202 caller's turn, 6: V.23 mark,
+                                      0: disabled */
     long legacy_elapsed;
     int legacy_v22_seen;
+    void *b202_ear;                 /* bm_answerer listening in probe 5 */
+    unsigned char b202_bits[1024];  /* what it has heard so far */
+    int b202_heard;
+    int b202_idle;                  /* samples since the last of them */
+    int b202_unproven;              /* Bell 202 for want of anything else:
+                                       nobody has been heard yet */
 
     sm_bitq_t txbits;               /* pppd bytes -> modem TX bits */
     int tx_lead_mark;               /* idle mark bits still owed before TX data */

@@ -6,10 +6,13 @@ if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 # copy already there) and runs its setup.sh, which asks the questions,
 # installs Docker if it has to, builds and starts everything.
 #
-#   bash install.sh                 into ~/V90AnswererSoftModem
-#   bash install.sh /opt/v90        somewhere else
-#   bash install.sh --help          what it does
-#   V90_BRANCH=main bash install.sh a branch or tag other than main
+#   bash update.sh                  updates the server folder this file is in
+#   bash update.sh /opt/v90         updates, or installs into, another folder
+#   bash update.sh --help           what it does
+#   V90_BRANCH=main bash update.sh  a branch or tag other than main
+#
+# The Releases page has this same file as Linux_Install_V<version>.sh. On its
+# own, outside a server folder, it installs into ~/V90AnswererSoftModem.
 #
 # Run it again later to update: your answers (deploy/generated/) and your BBS
 # (deploy/bbs/) are kept. Setup offers to do that by itself every night.
@@ -24,7 +27,7 @@ BRANCH=${V90_BRANCH:-main}
 # This file's own name, as the person has it (a Release calls it
 # Linux_Install_V<version>.sh); "bash" when it came through a pipe.
 ME=${0##*/}
-case $ME in bash|sh|-bash) ME=install.sh ;; esac
+case $ME in bash|sh|-bash) ME=update.sh ;; esac
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     C_B=$'\033[1m'; C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_D=$'\033[2m'; C_0=$'\033[0m'
@@ -42,7 +45,8 @@ usage() {
     cat <<EOF
 V.90 modem server installer (Linux)
 
-  bash $ME                 install into ~/V90AnswererSoftModem
+  bash $ME                 update the server folder this file is in, or
+                           install into ~/V90AnswererSoftModem if it is in none
   bash $ME /opt/v90        install into another folder
   bash $ME --help          this text
 
@@ -121,7 +125,11 @@ main() {
         -h|--help|help) usage; exit 0 ;;
         -*) die "Unknown option '$1'. Run: bash $ME --help" ;;
     esac
-    DIR=${1:-$HOME/V90AnswererSoftModem}
+    # In a server's folder, that server; as a file on its own, a new one.
+    local here=
+    if [ -f "$0" ]; then here=$(cd "$(dirname "$0")" && pwd); fi     # not through a pipe
+    [ -n "$here" ] && [ -f "$here/update.sh" ] && [ -f "$here/setup.sh" ] || here=
+    DIR=${1:-${here:-$HOME/V90AnswererSoftModem}}
     case $DIR in /*) ;; *) DIR=$PWD/$DIR ;; esac
 
     [ "$(uname -s)" = Linux ] || die "This installer is for Linux. On Windows, use the Windows_Install .exe
@@ -146,7 +154,7 @@ main() {
     echo
 
     # Run with sudo, everything lands in root's home and belongs to root.
-    if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ -z "${1-}" ]; then
+    if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ -z "${1-}" ] && [ -z "$here" ]; then
         warn "You started this with sudo, so it would install into root's home ($DIR)."
         warn "Usually you want it in your own: stop now (Ctrl-C) and run it without sudo"
         warn "(it asks for sudo itself when it needs it)."

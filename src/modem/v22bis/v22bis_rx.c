@@ -572,8 +572,36 @@ static void process_half_baud(v22bis_state_t *s, const sm_complexf_t *sample)
         tune_equalizer(s, &z, target);
         raw_bits = phase_steps[((nearest >> 2) - (s->rx.constellation_state >> 2)) & 3];
         bitstream = decode_baudx(s, nearest);
-        (void) bitstream;
         s->rx.training_count++;
+        if (s->bell212a)
+        {
+            /* Silicon Systems' 73K212 connect sequence: 231 to 308 ms of the
+               caller's scrambled marks, then ours for 774 ms, then data.
+               Unscrambled ones, a steady tone near 1050 Hz, also descramble
+               to ones: 16 of those dibits in a row are not a caller. */
+            s->rx.raw_history = (s->rx.raw_history << 2) | (uint64_t) raw_bits;
+            if (bitstream == 3 && (uint32_t) s->rx.raw_history != 0xFFFFFFFFu)
+                s->rx.pattern_repeats++;
+            else
+                s->rx.pattern_repeats = 0;
+            if (s->rx.pattern_repeats >= ms_to_symbols(270))
+            {
+                sm_log_message(&s->log, SM_LOG_FLOW, "+++ Bell 212A scrambled marks");
+                s->rx.pattern_repeats = 0;
+                s->rx.training_count = ms_to_symbols(270 + 765) - ms_to_symbols(774);
+                s->rx.training = V22BIS_RX_TRAINING_SCRAMBLED_ONES_AT_1200_SUSTAINING;
+                s->tx.training_count = 0;
+                s->tx.training = V22BIS_TX_TRAINING_TIMED_S11;
+            }
+            else if (s->rx.training_count >= ms_to_symbols(700)
+                     && s->rx.pattern_repeats < 16)
+            {
+                /* Trained on something that was not the caller (echo, noise):
+                   start afresh, the caller keeps sending until answered. */
+                v22bis_rx_restart(s);
+            }
+            break;
+        }
         if (rx_trace_enabled())
             fprintf(stderr, "TRACE scr1200 n=%d raw=%d repeats=%d neg=%d\n",
                     s->rx.training_count, raw_bits, s->rx.pattern_repeats,

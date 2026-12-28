@@ -154,7 +154,7 @@ func main() {
 
 func run(dir, branch string, noUpdate bool, args []string) error {
 	if runtime.GOOS != "windows" && !dryRun {
-		return errors.New("this is the Windows installer; on Linux use install.sh")
+		return errors.New("this is the Windows installer; on Linux use Linux_Install from the Releases page")
 	}
 	dir, err := filepath.Abs(dir)
 	if err != nil {

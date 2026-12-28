@@ -472,8 +472,8 @@ questions() {
     derive_ports
 
     echo; section "Modem modes"
-    info "The everyday modes (V.90 56k, V.34 33.6k, V.32bis, V.22bis, V.23, Bell 103,"
-    info "V.21 and HST) are always on. These extras can be switched on or off:"
+    info "The everyday modes (V.90 56k, V.34 33.6k, V.32bis, V.22bis, V.23, V.21, HST"
+    info "and Bell 103, 212A and 202) are always on. These extras can be switched on or off:"
     X2=${X2:-y}; K56=${K56:-n}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
     modes_list
     if [ "$X2$K56$PCM_UP$QC$V8BIS" = ynyyn ]; then hint "These are the recommended settings."; fi
@@ -1025,7 +1025,7 @@ cmd_update() {
         exec sg docker -c 'bash "$V90_ROOT/setup.sh" update --auto'
     fi
     [ -d "$ROOT/.git" ] && command -v git >/dev/null 2>&1 \
-        || die "This copy was not made with git, so run install.sh again to update it."
+        || die "This copy was not made with git, so run: bash update.sh"
     exec 9>"$GEN/update.lock"
     if command -v flock >/dev/null 2>&1; then flock -n 9 || die "An update is already running."; fi
     if [ "$auto" = y ]; then

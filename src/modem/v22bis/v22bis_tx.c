@@ -116,7 +116,7 @@ static sm_complexf_t training_get(v22bis_state_t *s)
         }
         return v22bis_constellation[(s->tx.constellation_state << 2) | 0x01];
     case V22BIS_TX_TRAINING_TIMED_S11:
-        if (++s->tx.training_count >= ms_to_symbols(756))
+        if (++s->tx.training_count >= (s->bell212a ? ms_to_symbols(774) : ms_to_symbols(756)))
         {
             if (s->negotiated_bit_rate == 2400)
             {
@@ -285,6 +285,7 @@ void v22bis_restart(v22bis_state_t *s)
         s->tx.rrc_filter_im[i] = 0.0f;
     }
     s->tx.rrc_filter_step = 0;
+    s->bell212a = false;
     s->tx.scramble_reg = 0;
     s->tx.scrambler_pattern_count = 0;
     s->tx.training = s->calling_party
@@ -322,6 +323,13 @@ void v22bis_restart(v22bis_state_t *s)
 
     s->negotiated_bit_rate = 1200;
     v22bis_rx_restart(s);
+}
+
+void v22bis_restart_bell212a(v22bis_state_t *s)
+{
+    v22bis_restart(s);
+    s->bell212a = true;
+    s->tx.training = V22BIS_TX_TRAINING_PARKED;
 }
 
 void v22bis_init(v22bis_state_t *s, bool calling_party, int bit_rate,
