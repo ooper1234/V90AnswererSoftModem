@@ -62,19 +62,19 @@ line.
 | Modulation | Down / up (bit/s) | How it is selected | Status |
 |---|---|---|---|
 | V.90 | up to 56 000 / 33 600 | V.8, caller offers V.90 | Main mode, live-tested on CX93010 USB |
-| V.92 PCM upstream | up to 56 000 / 48 000 | V.8, caller offers V.92; needs `V92_PCM_UPSTREAM=1` | tested on CX93010 USB |
+| V.92 PCM upstream | up to 56 000 / 48 000 | V.8, caller offers V.92; needs `V92_PCM_UPSTREAM=1` | tested on CX93010 USB, US Robotics 5686 |
 | V.92 Quick Connect, modem-on-hold | as V.90 | V.8 / V.8bis | Tested on CX93010 USB |
 | U.S. Robotics x2 | up to 56 000 / 33 600 | caller's x2 marker in V.34 phase 2; needs `V90_X2=1`, mu-law only | Experimental |
 | K56flex | 32 000–56 000 / V.34 upstream | V.8 bis selects it; needs `V90_K56=1` | Simulation-tested |
-| V.34 | up to 33 600 | V.8, or fallback from failed V.90 training | Live-tested |
+| V.34 | up to 33 600 | V.8, or fallback from failed V.90 training | Live-tested with CX93010 USB, US Robotics 5686 |
 | V.32terbo | up to 19 200 | the caller's V.32bis rate signal, B13/B14 | Simulation-tested |
-| V.32bis / V.32 | 14 400 / 9 600 | V.8, or a legacy caller's AA tone | Live-tested |
-| V.22bis / V.22 | 2 400 / 1 200 | V.8, or the legacy probe | Live-tested |
+| V.32bis / V.32 | 14 400 / 9 600 | V.8, or a legacy caller's AA tone | Live-tested with CX93010 USB |
+| V.22bis / V.22 | 2 400 / 1 200 | V.8, or the legacy probe | Live-tested with CX93010 USB |
 | V.23 | 1 200 / 75 (or reversed) | V.8, `--v23`, or last in the legacy probe | Connects; PPP untested |
 | Bell 212A | 1 200 / 1 200 | legacy probe (2225 Hz mark) | Simulation-tested |
 | Bell 202 | 1 200, one way at a time | caller's steady 1200 Hz mark, or its first words after the 2225 Hz tone, in the legacy probe; last resort after V.23; or `--b202` | Simulation-tested; see below |
-| Bell 103 | 300 / 300 | legacy probe (2225 Hz mark) | Connects |
-| V.21 | 300 / 300 | legacy probe (1650 Hz mark) | Simulation-tested |
+| Bell 103 | 300 / 300 | legacy probe (2225 Hz mark) | Tested with CX93010 USB, US Robotics 5686 |
+| V.21 | 300 / 300 | legacy probe (1650 Hz mark) | Tested with CX93010 USB |
 | U.S. Robotics HST | 14 400 / 450 (or 300) | caller's back channel heard during the legacy probe | Simulation-tested; see below |
 
 **Error correction and compression:** V.42 LAPM with V.42bis or V.44 on
