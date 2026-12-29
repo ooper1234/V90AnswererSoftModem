@@ -62,13 +62,6 @@ add_library(softmodem STATIC
     src/serial/sm_async.c
     src/ast_socket/sm_ast_socket.c
     src/ppp/sm_pppd.c
-    src/bbs/bbs.c
-    src/bbs/doors/door_manager.c
-    src/bbs/doors/blackjack.c
-    src/bbs/doors/hangman.c
-    src/bbs/doors/space_trader.c
-    src/bbs/doors/dungeon.c
-    src/bbs/doors/speed_challenge.c
     src/call/sm_call.c
     src/sip/sm_sip.c
     ${SM_V8_SRC}
@@ -102,8 +95,6 @@ target_link_libraries(v22bis_line_faults softmodem ${MATH_LIB})
 add_executable(replay_pcm tools/replay_pcm.c)
 target_link_libraries(replay_pcm softmodem ${MATH_LIB})
 
-add_executable(bbs_session_test tests/bbs_session.c)
-target_link_libraries(bbs_session_test softmodem ${MATH_LIB})
 add_executable(server_closed_test tests/server_closed.c)
 target_include_directories(server_closed_test PRIVATE ${CMAKE_SOURCE_DIR}/src/call)
 target_link_libraries(server_closed_test softmodem ${MATH_LIB})

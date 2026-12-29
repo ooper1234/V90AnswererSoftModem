@@ -178,18 +178,6 @@ brackets; a mistyped answer is simply asked again.
   start with them as they are, or to go through the questions again with
   your answers as the defaults.
 
-It also asks what callers get:
-
-| Choice | A caller gets |
-|---|---|
-| **a) PPP only** (default) | The internet |
-| **b) BBS + PPP** | Your BBS in a terminal program, and the internet with a dial-up connection |
-| **c) BBS only** | Your BBS, and no internet |
-
-> **A BBS is not included.** If you choose one, you have to write it yourself or
-> have an AI write it for you. Setup puts in a small example to start from;
-> [Make your own BBS](docs/make-a-bbs.md) shows how, with a text to give to an AI.
-
 Then it writes the configuration, builds and starts the containers, checks them, and prints the settings to type into your ATA.
 
 Afterwards:
@@ -212,7 +200,7 @@ Afterwards:
 between 4 and 6 it then looks for a newer version, builds it while the old one
 keeps answering, waits until no call is on, and switches over. If the new
 version does not build or start, it goes back to the one before and waits for
-a newer one. Your settings and BBS are kept. What it did is in
+a newer one. Your settings are kept. What it did is in
 `deploy/logs/update.log`. On Windows, run the installer again to update.
 
 Settings and passwords are kept in `deploy/generated/`, readable only by
@@ -226,12 +214,11 @@ For your own Asterisk instead, or no Docker, install by hand:
 ### Native build
 
 Install a current Rust toolchain (edition 2024, via https://rustup.rs),
-GCC, CMake, Python 3 and either `slirp` or `ppp`. The BBS loads SQLite at
-run time if it is there. On Ubuntu or Debian:
+GCC, CMake, Python 3 and either `slirp` or `ppp`. On Ubuntu or Debian:
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential cmake python3 libsqlite3-0 slirp ppp
+sudo apt-get install build-essential cmake python3 slirp ppp
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 git clone https://github.com/ooper1234/V90AnswererSoftModem.git
 cd V90AnswererSoftModem
@@ -392,9 +379,6 @@ A terminal program (`ATDT5551000`) shows CONNECT, but only a PPP dialler
 gets a network connection. `CONNECT 115200` is the serial port's speed, not
 the line's.
 
-To greet those callers with a BBS of your own, choose it in `setup.sh` and see
-[Make your own BBS](docs/make-a-bbs.md).
-
 Several modems can call at once: each call runs in its own process with its
 own training, error correction and PPP.
 
@@ -446,8 +430,7 @@ joe=password 192.168.1.245
 
 (The address after joe's password is for [callers on your local
 network](#callers-on-your-local-network) only.) Both ways work together, but
-`setup.sh` stores passwords hashed, which is better: a BBS of your own runs as
-the user who owns this file, and could read it. Keep the file to yourself
+`setup.sh` stores passwords hashed, which is better. Keep the file to yourself
 either way, as a hash from it is enough to log in.
 
 A change counts from the next call, without a restart. With at least one user
@@ -512,7 +495,7 @@ Run the tests:
 ```sh
 cargo test --release --manifest-path third_party/BinModem/Cargo.toml -p binmodemffi -p datapump -p ec
 cmake --build build --target legacy_detect_test && ./build/legacy_detect_test
-python3 -m pytest server-files/tests     # the audio pacer, and handing callers to a BBS or PPP
+python3 -m pytest server-files/tests     # the audio pacer
 ```
 
 For a byte-for-byte echo endpoint instead of PPP, run a second daemon on

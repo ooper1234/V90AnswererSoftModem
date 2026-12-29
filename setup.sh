@@ -253,7 +253,7 @@ find_docker() {
 # Callers on the local network (scripts/ppp-lan.py) need the kernel's PPP, which
 # Docker Desktop's machine is no place for: that is not on the local network.
 can_lan() { [ -z "${V90_SETUP_CMD:-}" ] && [ "$(uname -s)" = Linux ]; }
-on_lan() { [ "${PPP:-n}" = y ] && [ "${PPP_LAN:-n}" = y ]; }
+on_lan() { [ "${PPP_LAN:-n}" = y ]; }
 kernel_ppp() {
     on_lan && [ ! -c /dev/ppp ] || return 0
     info "Turning on PPP in the kernel (needs sudo)."
@@ -309,15 +309,10 @@ drop_faxd() {
     fi
 }
 
-# SERVICE (both, bbs or ppp) -> BBS and PPP, y or n.
-service_flags() {
-    : "${SERVICE:=ppp}"
-    case $SERVICE in
-        both) BBS=y; PPP=y ;;
-        bbs) BBS=y; PPP=n ;;
-        *) BBS=n; PPP=y ;;
-    esac
-}
+# Callers could get a BBS once. A server set up for one is not turned into
+# something else by itself: without the BBS, callers get the internet.
+was_bbs() { [ "${SERVICE:-ppp}" != ppp ]; }
+BBS_GONE="This server was set up with a BBS for callers, and there is no BBS in this version."
 
 need_setup() { [ -f "$GEN/stack.env" ] || die "Not set up yet. Run ./setup.sh first."; }
 
@@ -530,61 +525,36 @@ questions() {
         pick_one_56k
     fi
 
-    echo; section "What callers get"
-    warn "There is no ready-made BBS in here. If you want one, you have to write it"
-    warn "yourself or have an AI write it for you. The internet (PPP) needs nothing."
-    info "How to make a BBS, with an example: docs/make-a-bbs.md"
-    info "a) PPP only: callers' computers get the internet."
-    info "b) BBS + PPP: your own BBS for callers with a terminal program, and the"
-    info "   internet for computers that dial in."
-    info "c) BBS only: your own BBS, and no internet for callers."
-    local serve_def=a m
-    case ${SERVICE:-} in both) serve_def=b ;; bbs) serve_def=c ;; esac
-    ask_choice m "What should callers get: a, b or c" "$serve_def" a b c
-    case $m in a) SERVICE=ppp ;; b) SERVICE=both ;; c) SERVICE=bbs ;; esac
-    if [ "$SERVICE" != ppp ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
-        echo
-        info "Setup puts a small example in deploy/bbs/my-bbs.py, so that callers get"
-        info "something until you replace it with your own."
-        local yn; ask_yes yn "The BBS is yours to write (by hand or with an AI). Go on with it?" y
-        [ "$yn" = y ] || { SERVICE=ppp; info "PPP only, then. Run $CMD again if you change your mind."; }
-    fi
-    service_flags
-
-    if [ "$PPP" = y ]; then
-        echo; section "Dial-up login"
-        ask_lan
-        info "Once a modem connects, the caller's computer starts its internet connection"
-        info "(PPP), which can ask for a username and password."
-        if [ "$PPP_LAN" = y ]; then
-            info "Callers on your local network must always log in."
-            info "  y: choose a username and password here. You can add more users later."
-            info "  n: only the users you have added get in ($CMD user add NAME)."
-        else
-            info "  n: anyone who calls gets online; the dialer's username and password are"
-            info "     left blank (simplest). If you have added users ($CMD user add"
-            info "     NAME), everyone must log in all the same."
-            info "  y: callers must type the username and password you choose here."
-        fi
-        while true; do
-            ask_yes PPP_LOGIN "Require a username and password?" "$([ "$PPP_LAN" = y ] && echo y || echo "${PPP_LOGIN:-n}")"
-            [ "$PPP_LOGIN" = n ] && [ "$PPP_LAN" = y ] && [ "$(user_count)" = 0 ] || break
-            warn "There are no other users yet ($CMD user add NAME), so this one is needed."
-        done
-        if [ "$PPP_LOGIN" = y ]; then
-            ask_check PPP_USER "Dial-up username" "${PPP_USER:-dialup}" '^[A-Za-z0-9_.@-]{1,64}$' \
-                "Use letters, digits, '.', '_', '@' or '-' in the username."
-            while true; do
-                ask_password PPP_PASSWORD "Dial-up password"
-                [[ $PPP_PASSWORD =~ ^[^\'[:cntrl:]]{1,64}$ ]] && break
-                warn "Use up to 64 characters, without ' or control characters."
-                PPP_PASSWORD=
-            done
-        else
-            PPP_USER=; PPP_PASSWORD=
-        fi
+    echo; section "How callers get online"
+    ask_lan
+    info "Once a modem connects, the caller's computer starts its internet connection"
+    info "(PPP), which can ask for a username and password."
+    if [ "$PPP_LAN" = y ]; then
+        info "Callers on your local network must always log in."
+        info "  y: choose a username and password here. You can add more users later."
+        info "  n: only the users you have added get in ($CMD user add NAME)."
     else
-        PPP_LOGIN=${PPP_LOGIN:-n}
+        info "  n: anyone who calls gets online; the dialer's username and password are"
+        info "     left blank (simplest). If you have added users ($CMD user add"
+        info "     NAME), everyone must log in all the same."
+        info "  y: callers must type the username and password you choose here."
+    fi
+    while true; do
+        ask_yes PPP_LOGIN "Require a username and password?" "$([ "$PPP_LAN" = y ] && echo y || echo "${PPP_LOGIN:-n}")"
+        [ "$PPP_LOGIN" = n ] && [ "$PPP_LAN" = y ] && [ "$(user_count)" = 0 ] || break
+        warn "There are no other users yet ($CMD user add NAME), so this one is needed."
+    done
+    if [ "$PPP_LOGIN" = y ]; then
+        ask_check PPP_USER "Dial-up username" "${PPP_USER:-dialup}" '^[A-Za-z0-9_.@-]{1,64}$' \
+            "Use letters, digits, '.', '_', '@' or '-' in the username."
+        while true; do
+            ask_password PPP_PASSWORD "Dial-up password"
+            [[ $PPP_PASSWORD =~ ^[^\'[:cntrl:]]{1,64}$ ]] && break
+            warn "Use up to 64 characters, without ' or control characters."
+            PPP_PASSWORD=
+        done
+    else
+        PPP_USER=; PPP_PASSWORD=
     fi
 
     echo; section "Call recording"
@@ -598,9 +568,7 @@ questions() {
     if can_autoupdate; then
         echo; section "Automatic updates"
         info "Once a night this machine can look for a newer version of the server and"
-        local kept="your settings"
-        if [ "$BBS" = y ]; then kept="your settings and BBS"; fi
-        info "install it. It waits while a call is on, keeps $kept,"
+        info "install it. It waits while a call is on, keeps your settings,"
         info "and goes back to the version before if the new one does not start."
         info "The code comes from $(update_source)."
         ask_yes AUTO_UPDATE "Update automatically?" "${AUTO_UPDATE:-n}"
@@ -698,14 +666,8 @@ summary() {
     row "Ports" "SIP $SIP_PORT/udp, sound $RTP_START-$RTP_END/udp"
     row "Extra modem modes" "x2 $(onoff "$X2"), K56flex $(onoff "$K56"), PCM upstream $(onoff "$PCM_UP"),"
     row "" "Quick Connect $(onoff "$QC"), V.8bis $(onoff "$V8BIS")"
-    case $SERVICE in
-        both) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), and the internet (PPP)" ;;
-        bbs) row "Callers get" "your BBS (deploy/bbs/my-bbs.py), no internet" ;;
-        *) row "Callers get" "the internet (PPP)" ;;
-    esac
     if on_lan; then row "Callers' addresses" "$PPP_LAN_POOL, on your local network"; fi
-    if [ "$PPP" = n ]; then :
-    elif [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)$(more_users)"
+    if [ "$PPP_LOGIN" = y ]; then row "Dial-up login" "username $PPP_USER (password set)$(more_users)"
     elif [ "$(user_count)" != 0 ]; then row "Dial-up login" "$(user_count) user(s) ($CMD user list)"
     else row "Dial-up login" "none (anyone who calls gets online)"; fi
     row "Call recording" "$([ "$RECORD" = y ] && echo "on, in deploy/recordings" || echo off)"
@@ -857,7 +819,6 @@ Only with callers on your local network:
         save_user "$name" "$hash" "$address"
         if [ "$what" = add ]; then good "Added $name."; else good "New password for $name."; fi
     fi
-    [ "$PPP" = y ] || warn "Callers get only the BBS now, so PPP users have no use yet ($CMD changes that)."
     find_docker
     # A server started by an older version does not have the folder with the users.
     if [ "$("${DOCKER[@]}" inspect -f '{{.State.Running}}' v90modem-answerer 2>/dev/null)" != true ]; then
@@ -910,27 +871,22 @@ EOF
 
 write_configs() {
     umask 077
-    mkdir -p "$GEN" "$DEPLOY/logs" "$DEPLOY/bbs"
+    mkdir -p "$GEN" "$DEPLOY/logs"
     if [ "$RECORD" = y ]; then mkdir -p "$DEPLOY/recordings"; fi
     start_users
-    # Something to start from; never over a BBS that is there.
-    if [ "$BBS" = y ] && [ ! -e "$DEPLOY/bbs/my-bbs.py" ]; then
-        cp "$ROOT/scripts/example-bbs.py" "$DEPLOY/bbs/my-bbs.py"
-    fi
     chmod 700 "$GEN"
 
     # Saved answers, for the next run.
     {
         for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS USE_ATA2 ATA2_USER ATA2_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
                  TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS \
-                 PPP_LOGIN PPP_USER PPP_PASSWORD PPP_LAN PPP_LAN_POOL PPP_LAN_DNS SERVICE RECORD AUTO_UPDATE; do
+                 PPP_LOGIN PPP_USER PPP_PASSWORD PPP_LAN PPP_LAN_POOL PPP_LAN_DNS RECORD AUTO_UPDATE; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
 
     {
         printf 'PACER_PORT=%s\nANSWERER_PORT=%s\n' "$PACER_PORT" "$ANSWERER_PORT"
-        if [ "$BBS" = y ]; then echo "CALL_PROGRAM=/opt/v90/answer-call.py"; fi
         if [ "$RECORD" = y ]; then echo "RECORD_GID=$(stat -c %g "$DEPLOY")"; fi
     } > "$GEN/stack.env"
 
@@ -956,10 +912,8 @@ V90_K56=$(yes1 "$K56")
 V92_PCM_UPSTREAM=$(yes1 "$PCM_UP")
 V92_PCM_ECHO=$(yes1 "$PCM_UP")
 EOF
-    # What callers get: the BBS, the internet (PPP) or both.
-    printf 'V90_SERVICE=%s\n' "$SERVICE" >> "$GEN/answerer.env"
     # The dial-up login, single-quoted so Compose takes it as it is.
-    if [ "$PPP" = y ] && [ "$PPP_LOGIN" = y ]; then
+    if [ "$PPP_LOGIN" = y ]; then
         printf "# PPP asks callers for this login (PAP).\nPPP_USER='%s'\nPPP_PASSWORD='%s'\n" "$PPP_USER" "$PPP_PASSWORD" >> "$GEN/answerer.env"
     fi
     if on_lan; then
@@ -1203,29 +1157,20 @@ instructions() {
         step "Check this machine's firewall"
         info "   If it has one turned on, allow UDP port $SIP_PORT and UDP $RTP_START-$RTP_END."
     fi
-    if [ "$BBS" = y ]; then
-        step "Make your BBS"
-        info "   It is deploy/bbs/my-bbs.py, a small example for now. Write your own over it,"
-        info "   by hand or with an AI: docs/make-a-bbs.md shows how. The next caller gets"
-        info "   the new one, without a restart."
-        info "   Call it with a terminal program (HyperTerminal, minicom, BinModem...)."
+    step "Set up the dial-up connection on the calling computer"
+    if [ "${PPP_LOGIN:-n}" = y ]; then
+        info "   Username: $PPP_USER   Password: the one you chose"
+        info "   (another username for each person: $CMD user add NAME)"
+    elif [ "$(user_count)" != 0 ]; then
+        info "   Username and password: as made with $CMD user add NAME."
+    else
+        info "   Leave the username and password blank."
     fi
-    if [ "$PPP" = y ]; then
-        step "Set up the dial-up connection on the calling computer"
-        if [ "${PPP_LOGIN:-n}" = y ]; then
-            info "   Username: $PPP_USER   Password: the one you chose"
-            info "   (another username for each person: $CMD user add NAME)"
-        elif [ "$(user_count)" != 0 ]; then
-            info "   Username and password: as made with $CMD user add NAME."
-        else
-            info "   Leave the username and password blank."
-        fi
-        info "   DNS server: $(if on_lan; then echo "$PPP_LAN_DNS"; else echo 10.0.2.3; fi)"
-        if on_lan; then
-            info "   Two modems on one computer can share a connection: turn on multilink there."
-            info "   Each caller gets one of the addresses $PPP_LAN_POOL. To give"
-            info "   someone always the same one: $CMD user address NAME ADDRESS."
-        fi
+    info "   DNS server: $(if on_lan; then echo "$PPP_LAN_DNS"; else echo 10.0.2.3; fi)"
+    if on_lan; then
+        info "   Two modems on one computer can share a connection: turn on multilink there."
+        info "   Each caller gets one of the addresses $PPP_LAN_POOL. To give"
+        info "   someone always the same one: $CMD user address NAME ADDRESS."
     fi
     echo
     bold "Useful commands"
@@ -1261,10 +1206,7 @@ $(bash -n "$SETTINGS" 2>&1 | head -2 || true)"
     : "${PPP_LOGIN:=n}" "${PPP_USER:=}" "${PPP_PASSWORD:=}"
     : "${USE_ATA2:=n}" "${ATA2_USER:=}" "${ATA2_PASS:=}"
     : "${PPP_LAN:=n}" "${PPP_LAN_POOL:=}" "${PPP_LAN_DNS:=1.1.1.1}"
-    # A server set up before there was a BBS stays as it was: PPP only.
-    if [ -z "${SERVICE:-}" ] && [ -f "$SETTINGS" ]; then SERVICE=ppp; fi
     : "${RECORD:=n}" "${AUTO_UPDATE:=}"
-    service_flags
 }
 
 # --- updates ----------------------------------------------------------------
@@ -1411,6 +1353,15 @@ finish_update() {
         warn "not updated and goes on as it is. The fax server is now: $FAX_URL"
         return 0
     fi
+    if was_bbs; then
+        # Nor give callers the internet where they had a BBS.
+        git -C "$ROOT" rev-parse HEAD > "$GEN/update.failed"
+        git -C "$ROOT" reset --quiet --keep "$old"
+        warn "Newer versions have no BBS, and this server gives callers one. It was not"
+        warn "updated and goes on as it is. To update it: run $CMD, choose b, then PPP only,"
+        warn "and after that $CMD update."
+        return 0
+    fi
     cp -p "$SETTINGS" "$SETTINGS.before"      # write_configs may drop what only the old version asks
     write_configs
     if compose build; then
@@ -1456,6 +1407,13 @@ cmd_setup() {
         warn "  $FAX_URL"
         local yn; ask_yes yn "Turn this one into a modem server instead?" n
         [ "$yn" = y ] || { keep_fax_only; exit 0; }
+    fi
+
+    if was_bbs; then
+        warn "$BBS_GONE"
+        warn "Callers get the internet (PPP) from now on. Your own files in deploy/bbs stay."
+        echo
+        SERVICE=ppp
     fi
 
     local again=n
@@ -1565,6 +1523,7 @@ cmd_apply() {
     [ $# = 0 ] || die "Type: $CMD apply"
     find_docker; need_setup; load_settings; derive_ports
     ! was_fax_only || die "This server was set up for faxes only. Run $CMD."
+    ! was_bbs || die "$BBS_GONE Run $CMD."
     (umask 077; start_users)
     check_lan
     summary; echo
@@ -1574,8 +1533,7 @@ cmd_apply() {
 }
 
 ppp_now() {
-    if [ "$PPP" != y ]; then row "PPP" "off (callers get only the BBS)"
-    elif on_lan; then row "PPP" "lan: on your local network, through pppd ($PPP_LAN_POOL)"
+    if on_lan; then row "PPP" "lan: on your local network, through pppd ($PPP_LAN_POOL)"
     else row "PPP" "slirp: hidden behind this server"; fi
 }
 
@@ -1593,7 +1551,7 @@ cmd_ppp() {
         *) die "Type $CMD ppp lan, or $CMD ppp slirp." ;;
     esac
     ! was_fax_only || die "This server was set up for faxes only. Run $CMD."
-    [ "$PPP" = y ] || die "Callers get only the BBS now, not the internet. Run $CMD and choose b to change that."
+    ! was_bbs || die "$BBS_GONE Run $CMD."
     find_docker; derive_ports
     (umask 077; start_users)
     if [ "$what" = slirp ]; then PPP_LAN=n
@@ -1636,7 +1594,7 @@ cmd_status() {
         echo; bold "Passwords"
         if [ "${USE_ATA:-n}" = y ]; then row "ATA password" "$ATA_PASS"; fi
         if [ "${USE_ATA:-n}" = y ] && [ "$USE_ATA2" = y ]; then row "Second line" "$ATA2_PASS"; fi
-        if [ "$PPP" = y ] && [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
+        if [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
         if [ "${USE_ATA:-n}" != y ] && [ "${PPP_LOGIN:-n}" != y ]; then info "(no passwords to show)"; fi
     fi
     instructions again
@@ -1695,6 +1653,7 @@ main() {
             load_settings
             ! was_fax_only || die "This server was set up for faxes only, and this version is for modems only.
        The fax server is now: $FAX_URL"
+            ! was_bbs || die "$BBS_GONE Run $CMD."
             (umask 077; start_users)     # or Docker makes the folder, as root
             compose up -d --force-recreate
             echo; good "Restarted. $CMD status shows how it is doing." ;;

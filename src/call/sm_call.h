@@ -45,7 +45,6 @@ typedef struct {
     const char *log_dir;
     const char *ip_up_script;
     const char *ip_down_script;
-    const char *bbs_db;
     int auth;
     int enable_ppp;
     int echo_data;                  /* loop data back instead of using pppd */
@@ -91,7 +90,6 @@ typedef struct {
     int v22_rx_guard;               /* samples of V.22bis RX squelch after a V.8 handover */
     int v22_ec_seen;                /* last V.42 phase logged, -1 none */
     int v22_tick_rem;               /* samples not yet counted as a ms */
-    void *bbs;                     /* bbs_session_t while selecting/BBS */
     char bm_phase_seen[96];         /* last phase string logged */
     int bm_ec_seen;                 /* last V.42 phase logged */
     long bm_nocarrier;              /* samples since the far end's carrier */
@@ -124,7 +122,7 @@ typedef struct {
     int ppp_fd;
     pid_t pppd_pid;
     int ppp_started;
-    /* The server side (pppd, or the BBS behind the login screen) closed the
+    /* The server side (pppd) closed the
        pty: nothing more can flow, so the call is hung up once its last
        bytes are down the line (sm_call_server_closed_step). */
     int ppp_closed;

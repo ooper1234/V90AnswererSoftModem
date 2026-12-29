@@ -1,7 +1,6 @@
 #include "sm_call.h"
 
 #include "ppp/sm_pppd.h"
-#include "bbs/bbs.h"
 
 #include <stdlib.h>
 
@@ -56,50 +55,6 @@ static size_t dump_max(void)
 /* ------------------------------------------------------------------ */
 
 static int start_pppd(sm_call_t *c);
-
-static void bbs_write(void *ud, const uint8_t *data, size_t len)
-{
-    sm_call_t *c = ud;
-    size_t i;
-    for (i = 0; i < len; i++)
-    {
-        if (sm_bitq_push_byte(&c->txbits, data[i]) < 0)
-        {
-            sm_log_message(&c->log, SM_LOG_WARNING, "BBS output queue full");
-            break;
-        }
-    }
-    c->data_bytes_tx += i;
-}
-
-static void start_bbs_selector(sm_call_t *c)
-{
-    bbs_connection_meta_t m;
-    if (c->bbs || c->cfg.echo_data)
-        return;
-    memset(&m, 0, sizeof(m));
-    m.protocol = c->mode == SM_CALL_MODE_V34 ? "V.34"
-                 : c->modem.bell212a ? "Bell 212A" : "V.22bis";
-    m.tx_bps = c->negotiated_rate;
-    m.rx_bps = c->negotiated_rate;
-#ifdef SM_HAVE_BM
-    if (c->bm)
-    {
-        m.protocol = "V.34";
-        m.tx_bps = bm_rate_tx(c->bm);
-        m.rx_bps = bm_rate_rx(c->bm);
-    }
-#endif
-    m.connected = 1;
-    m.connected_at = time(NULL);
-    m.carrier_state = 1;
-    /* RTP statistics live in sm_sip and are not carried by AudioSocket yet. */
-    m.packets_rx = m.packets_tx = m.packets_lost = -1;
-    m.jitter_ms = -1.0;
-    c->bbs = bbs_session_create(c->cfg.bbs_db, &m, bbs_write, c);
-    if (c->bbs)
-        bbs_session_start(c->bbs);
-}
 
 static int call_get_bit(void *ud)
 {
@@ -576,7 +531,7 @@ static void pump_ppp(sm_call_t *c)
         }
     }
 
-    /* Modem RX -> selector/BBS, pppd, or echo. */
+    /* Modem RX -> pppd, or echo. */
     if (c->phase == SM_CALL_DATA || retains_validated_rx(c))
     {
         /* PPP takes all the relay has room for: 256 each 20 ms was 12800
@@ -586,7 +541,7 @@ static void pump_ppp(sm_call_t *c)
         /* LAPM has already acknowledged these bytes. Leave them in the
            deframer until the PPP relay has capacity instead of taking and
            discarding them when a blocked relay fills ppy_out. */
-        if (c->ppp_started && c->ppp_fd >= 0 && !c->bbs && !c->cfg.echo_data)
+        if (c->ppp_started && c->ppp_fd >= 0 && !c->cfg.echo_data)
         {
             int room;
             ppp_flush(c);
@@ -603,40 +558,6 @@ static void pump_ppp(sm_call_t *c)
                 sm_bitq_push_byte(&c->txbits, tmp[i]);
             c->data_bytes_tx += n;
             c->data_bytes_rx += n;
-            return;
-        }
-
-        if (c->bbs)
-        {
-            int route;
-            if (n > 0)
-                bbs_session_feed((bbs_session_t *) c->bbs, tmp, (size_t) n);
-            route = bbs_session_route((bbs_session_t *) c->bbs);
-            c->data_bytes_rx += n;
-            if (route == BBS_ROUTE_HANGUP)
-            {
-                c->phase = SM_CALL_HANGUP;
-                return;
-            }
-            if (route != BBS_ROUTE_PPP)
-                return;
-            if (c->cfg.enable_ppp && c->ppp_fd < 0 && start_pppd(c) < 0)
-            {
-                c->phase = SM_CALL_HANGUP;
-                return;
-            }
-            if (c->ppp_fd >= 0)
-            {
-                uint8_t early[1024];
-                size_t en = bbs_session_take_ppp((bbs_session_t *) c->bbs,
-                                                  early, sizeof(early));
-                if (en > sizeof(c->ppy_out)) en = sizeof(c->ppy_out);
-                memcpy(c->ppy_out, early, en);
-                c->ppy_out_len = (int) en;
-            }
-            bbs_session_destroy((bbs_session_t *) c->bbs);
-            c->bbs = NULL;
-            ppp_flush(c);
             return;
         }
 
@@ -975,8 +896,8 @@ int sm_call_server_closed_step(long long *since_close, long long *since_drained,
         || *since_close >= 20LL * SM_SAMPLE_RATE;
 }
 
-/* The BBS logged the caller off, or PPP ended: hang up rather than leave
-   the caller on a line that can never carry anything again. */
+/* PPP ended: hang up rather than leave the caller on a line that can never
+   carry anything again. */
 static void server_closed_service(sm_call_t *c, int n)
 {
     int drained;
@@ -995,7 +916,7 @@ static void server_closed_service(sm_call_t *c, int n)
     if (sm_call_server_closed_step(&c->ppp_closed_samples, &c->ppp_drained_samples, n, drained))
     {
         sm_log_message(&c->log, SM_LOG_FLOW,
-                       "call ended: the server side closed (BBS logoff or PPP ended) %.1f s ago%s, hanging up",
+                       "call ended: the server side closed (PPP ended) %.1f s ago%s, hanging up",
                        (double) c->ppp_closed_samples / SM_SAMPLE_RATE,
                        drained ? "" : " and the last bytes would not drain");
         c->phase = SM_CALL_HANGUP;
@@ -1442,9 +1363,6 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
 
     c->samples_in += n;
     c->samples_out += n;
-    if (c->bbs)
-        bbs_session_tick((bbs_session_t *) c->bbs,
-                         (unsigned) ((long long) n * 1000 / SM_SAMPLE_RATE));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1591,10 +1509,6 @@ int sm_call_run(sm_call_t *c, int socket_fd)
         }
         sm_log_message(&c->log, SM_LOG_DEBUG, "pre-call msg kind=0x%02x len=%d", kind, (int) plen);
     }
-
-    /* pppd is started only after the caller selects PPP (or sends an LCP
-       frame directly). Starting it here used to queue binary PPP across the
-       modem before the post-CONNECT BBS/PPP choice could be shown. */
 
     clock_gettime(CLOCK_MONOTONIC, &call_started);
     while (c->phase != SM_CALL_HANGUP)
@@ -1752,11 +1666,6 @@ out:
     }
     /*endif*/
 #endif
-    if (c->bbs)
-    {
-        bbs_session_destroy((bbs_session_t *) c->bbs);
-        c->bbs = NULL;
-    }
     /* Explicit AudioSocket termination also releases receivers that do not
        promptly notice TCP EOF. Best effort: the peer may already be gone. */
     (void) sm_ast_write(&c->as, SM_AS_KIND_HANGUP, NULL, 0);

@@ -1,5 +1,5 @@
 /* sm_call_server_closed_step: hang up once the last bytes are sent after
-   the BBS or pppd closed the pty, or 20 s after at the latest. */
+   pppd closed the pty, or 20 s after at the latest. */
 #include <assert.h>
 #include <stdio.h>
 #include "sm_call.h"
