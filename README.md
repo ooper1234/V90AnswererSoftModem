@@ -104,17 +104,6 @@ first about 35 s in, once V.21 and V.23 have gone unanswered. `--b202` answers
 in Bell 202 only, at once. There is no error correction, and the
 optional 387 Hz reverse channel is not implemented.
 
-## Faxes
-
-This server answers modems only. Receiving faxes is a project of its own,
-[FaxSoftModemServer](https://github.com/ooper1234/FaxSoftModemServer), on a number of its own. The
-two shared a number before, but a server can only tell a fax from a modem by
-its tones, and plenty of modems use the same ones.
-
-Updating a server that took modems and faxes makes it answer modems only (the
-faxes you have stay in `deploy/fax/`). One set up for faxes only is not
-updated: it goes on as it is.
-
 ## What you need
 
 - A Linux machine with Docker, or Windows with Docker Desktop (see below).
