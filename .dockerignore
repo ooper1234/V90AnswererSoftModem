@@ -13,3 +13,7 @@ deploy/recordings
 deploy/fax
 deploy/handoff
 deploy/bbs
+# Not part of the program: a change in them needs no compiling.
+setup.sh
+update.sh
+README.md

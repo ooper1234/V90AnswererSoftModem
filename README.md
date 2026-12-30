@@ -165,23 +165,46 @@ brackets; a mistyped answer is simply asked again.
 - **Behind a router**, it looks up your public address and suggests it.
 - **Ports** in use by something else are pointed out while you are asked,
   with a chance to choose others.
-- **Running it again** shows your saved settings and offers to rebuild and
-  start with them as they are, or to go through the questions again with
-  your answers as the defaults.
+- **Running it again** opens [the menu](#the-menu).
 
 Then it writes the configuration, builds and starts the containers, checks them, and prints the settings to type into your ATA.
 
-Afterwards:
+### The menu
+
+Once the server is set up, `./setup.sh` opens a menu, like an old BBS. Type a
+letter and press Enter:
+
+```
+   [M] Modem Config           x2, PCM upstream, Quick Connect
+   [S] SIP Config             ATA (2 lines), Callcentric
+   [I] Internet Config        through this server
+   [U] User Config            3 users
+   [N] Network Config         192.168.1.50, SIP port 5060
+   [R] Recording              off
+
+   [T] Status                 what is running, recent calls
+   [L] Live Log               watch calls as they happen
+   [H] How to Connect         what to type into the ATA and the PC
+   [C] Server Control         restart, stop, update and more
+```
+
+Changed settings wait until you choose **A** (Apply Changes), so the server
+restarts only once; **X** undoes them. Users count from the next call, without
+a restart. If there is newer code than the server was built from (after running
+an installer again, say), it offers to build it first.
+
+The same things as single commands:
 
 | Command | Does |
 |---|---|
-| `./setup.sh` | Change settings (your previous answers are the defaults) |
+| `./setup.sh` | The menu (the first time: the questions) |
 | `./setup.sh status` | What is running, registrations, recent calls |
 | `./setup.sh status --show-password` | The same, plus the ATA's password |
 | `./setup.sh logs` | Follow the logs |
 | `./setup.sh user add NAME` | Add a PPP user (also `user list`, `user password NAME`, `user remove NAME`) |
 | `./setup.sh ppp lan` / `slirp` | Put callers on your local network (pppd), or behind the server (SLiRP) |
 | `./setup.sh apply` | Use what you changed in `deploy/generated/settings.env`, with no questions |
+| `./setup.sh rebuild` | Build it again and start it, with the saved settings |
 | `./setup.sh update` | Update to the newest version now |
 | `./setup.sh autoupdate on` / `off` | Update by itself every night, or not |
 | `./setup.sh restart` / `stop` | Restart or stop it |
@@ -247,10 +270,9 @@ variables; see [Modem options](#modem-options).
 
 ### With setup.sh
 
-The easiest way to change anything is to run `./setup.sh` again: every
-question starts with your previous answer, so press Enter to keep it and
-type only what changes. It rewrites the configuration and restarts the
-containers.
+The easiest way to change anything is [the menu](#the-menu) that
+`./setup.sh` opens. Applying a change there rewrites the configuration and
+restarts the containers.
 
 It keeps these files in `deploy/generated/`:
 
@@ -264,8 +286,8 @@ It keeps these files in `deploy/generated/`:
 | `stack.env` | The internal AudioSocket ports |
 
 To change a modem option that setup.sh does not ask about, edit
-`deploy/generated/answerer.env` and run `./setup.sh restart`. Running
-`./setup.sh` again rewrites that file, so set those options again after it.
+`deploy/generated/answerer.env` and run `./setup.sh restart`. Applying
+changes in the menu rewrites that file, so set those options again after it.
 
 `deploy/` also has examples of `settings.env`, `answerer.env` and `stack.env`,
 with every option commented out and no real passwords, for setting the server
@@ -378,10 +400,11 @@ own training, error correction and PPP.
 Two modems on one computer can share a connection that is up to twice as fast.
 At home:
 
-1. Run `./setup.sh`, choose b, and answer y to "Add a second local line?". Each
+1. Run `./setup.sh`, and turn on the second local line in SIP Config. Each
    line gets its own SIP login; a two-line ATA such as the PAP2 takes both.
-2. Answer y to "Put callers on your local network?" as well (see
-   [below](#callers-on-your-local-network)): SLiRP cannot join calls.
+2. Choose "On your local network" in Internet Config as well (see
+   [below](#callers-on-your-local-network)): SLiRP cannot join calls. Then
+   apply the changes.
 3. On the computer, turn on multilink for both modems and dial the same number
    with the same PPP username on each. In Windows, tick both modems in the
    connection's properties and "All devices call the same numbers".
@@ -456,7 +479,7 @@ Good to know:
 
 ### Recording calls
 
-`setup.sh` asks "Record calls?" (off by default). With y, every call's sound
+`setup.sh` can record calls (Recording in the menu; off by default). Then every call's sound
 goes to `deploy/recordings/`, as three WAV files named after the time it
 started (UTC): both sides together, and `-caller` and `-server` alone. That is
 about 3 MB for each minute. Nothing is deleted by itself, so tidy up now and

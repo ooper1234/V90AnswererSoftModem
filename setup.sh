@@ -17,9 +17,9 @@ CMD=${V90_SETUP_CMD:-./setup.sh}
 
 # Colours only on a terminal, and never with NO_COLOR set.
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-    C_B=$'\033[1m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_G=$'\033[32m'; C_D=$'\033[2m'; C_0=$'\033[0m'
+    C_B=$'\033[1m'; C_Y=$'\033[33m'; C_R=$'\033[31m'; C_G=$'\033[32m'; C_D=$'\033[2m'; C_C=$'\033[36m'; C_0=$'\033[0m'
 else
-    C_B=; C_Y=; C_R=; C_G=; C_D=; C_0=
+    C_B=; C_Y=; C_R=; C_G=; C_D=; C_C=; C_0=
 fi
 bold() { printf '%s%s%s\n' "$C_B" "$*" "$C_0"; }
 info() { printf '  %s\n' "$*"; }
@@ -31,8 +31,21 @@ die()  { printf '%sError: %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
 # What has happened so far, for the messages when something stops it.
 STAGE=asking
 COMMAND=${1:-setup}
+IN_MENU=n   # y: the menu is on (further down)
+IN_PART=n   # y: doing one thing chosen there, and then back to it
+# Ctrl-C at a password leaves what is typed next hidden, too.
+show_typing() { if [ -t 0 ]; then stty echo 2>/dev/null || true; fi; }
 on_interrupt() {
+    show_typing
     echo
+    if [ "$IN_PART" = y ]; then
+        case $STAGE in asking|done) warn "Stopped." ;; *) warn "Stopped while $STAGE." ;; esac
+        exit 130
+    fi
+    if [ "$IN_MENU" = y ]; then
+        ! changed || warn "The changes you had not applied are dropped."
+        exit 130
+    fi
     [ "$COMMAND" = setup ] || exit 130
     case $STAGE in
         asking) warn "Stopped. Nothing was changed." ;;
@@ -43,6 +56,10 @@ on_interrupt() {
 on_error() {
     local code=$? line=$1
     echo
+    if [ "$IN_PART" = y ]; then
+        warn "That stopped unexpectedly (line $line of setup.sh, exit code $code)."
+        exit "$code"
+    fi
     if [ "$COMMAND" != setup ]; then
         warn "'$CMD $COMMAND' stopped unexpectedly (line $line of setup.sh, exit code $code)."
         warn "$CMD logs may show why."
@@ -50,7 +67,7 @@ on_error() {
     fi
     warn "Setup stopped unexpectedly (line $line of setup.sh, exit code $code)."
     [ "$STAGE" = asking ] && warn "Nothing was changed." \
-        || warn "It stopped while $STAGE. Your answers are saved: run $CMD again and choose a."
+        || warn "It stopped while $STAGE. Your answers are saved: run $CMD again to finish."
     warn "If it happens again, $CMD logs may show why."
     exit "$code"
 }
@@ -61,6 +78,7 @@ trap 'on_error $LINENO' ERR
 # asking the same question for ever.
 no_input() {
     echo
+    [ "$IN_MENU" = n ] || die "No answer could be read (input ended)."
     if [ "$STAGE" = asking ]; then die "No answer could be read (input ended). Nothing was changed.
        Run $CMD in a terminal so it can ask its questions."; fi
     die "No answer could be read (input ended)."
@@ -188,9 +206,14 @@ ask_secret() {
 
 valid_port() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]; }
 
+OUR_PORTS=
+our_ports() {
+    OURS=$("${DOCKER[@]}" ps -q --filter name=^v90modem-asterisk$ 2>/dev/null || true)
+    [ -z "${PACER_PORT:-}" ] || OUR_PORTS="${SIP_PORT:-} $PACER_PORT $((PACER_PORT + 1))"
+}
 port_busy() { # proto port
     # Ports our own running stack holds are not in anyone's way.
-    [ -n "${OURS:-}" ] && return 1
+    [ -n "${OURS:-}" ] && [[ " $OUR_PORTS " == *" $2 "* ]] && return 1
     local flag; [ "$1" = udp ] && flag=-lun || flag=-ltn
     ss $flag 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$2\$"
 }
@@ -318,26 +341,30 @@ need_setup() { [ -f "$GEN/stack.env" ] || die "Not set up yet. Run ./setup.sh fi
 
 # --- the questions ----------------------------------------------------------
 
-questions() {
-    local lan_ip lan_net
-    SECTION=0
+# Each subject has a function of its own: the first setup asks them all, one
+# after the other, and the menu asks the one that is chosen there.
+
+# This machine's address and network, as far as they can be found out.
+find_network() {
+    [ -z "${FOUND_IP+x}" ] || return 0
     # setup.exe on Windows runs this in a container inside Docker Desktop's
     # VM, where the routes are the VM's: it passes the PC's own LAN address
     # and network in V90_LAN_IP and V90_LAN_NET instead.
     if [ -n "${V90_LAN_IP:-}" ]; then
-        lan_ip=$V90_LAN_IP
-        lan_net=${V90_LAN_NET:-}
+        FOUND_IP=$V90_LAN_IP
+        FOUND_NET=${V90_LAN_NET:-}
     else
-        lan_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' | head -1)
-        lan_net=$(ip -4 -o addr show 2>/dev/null | awk -v ip="${lan_ip:-x}" '$4 ~ "^"ip"/" {print $4}' | head -1)
+        FOUND_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' | head -1)
+        FOUND_NET=$(ip -4 -o addr show 2>/dev/null | awk -v ip="${FOUND_IP:-x}" '$4 ~ "^"ip"/" {print $4}' | head -1)
     fi
-    if [ -n "$lan_net" ]; then lan_net=$(network_of "$lan_net" || echo "$lan_net"); fi
+    if [ -n "$FOUND_NET" ]; then FOUND_NET=$(network_of "$FOUND_NET" || echo "$FOUND_NET"); fi
+}
 
-    section "A local ATA line"
+ask_ata() {
     info "An ATA (\"analog telephone adapter\", such as a Linksys PAP2) is a small box"
     info "with a phone socket. Plug a real modem into it, and it can dial this"
     info "server over your home network, with no phone company involved."
-    hint "No ATA? Answer n. Callers can still reach you through a SIP provider (step 3)."
+    hint "No ATA? Answer n. Callers can still reach you through a SIP provider."
     ask_yes USE_ATA "Do you want a local ATA line?" "${USE_ATA:-y}"
     if [ "$USE_ATA" = y ]; then
         echo
@@ -350,42 +377,48 @@ questions() {
         ask_secret ATA_PASS "SIP password for the ATA"
         ask_check MODEM_NUMBER "Number the modem dials" "${MODEM_NUMBER:-5551000}" '^[0-9]{1,20}$' \
             "The number must be digits only."
-        echo
-        info "A second line lets two modems call at the same time. One computer can join"
-        info "both calls into one faster connection (multilink); for that, also put callers"
-        info "on your local network when asked further on. A PAP2 has two phone sockets."
-        ask_yes USE_ATA2 "Add a second local line?" "${USE_ATA2:-n}"
-        ATA2_PASS_MADE=n
-        if [ "$USE_ATA2" = y ]; then
-            while true; do
-                ask_check ATA2_USER "SIP username for the second line" "${ATA2_USER:-modem2}" '^[A-Za-z0-9_.-]{1,32}$' \
-                    "Use letters, digits, '.', '_' or '-' in the username."
-                [ "$ATA2_USER" = "$ATA_USER" ] || break
-                warn "Each line needs a username of its own."; ATA2_USER=
-            done
-            [ -z "${ATA2_PASS:-}" ] && ATA2_PASS_MADE=y
-            ask_secret ATA2_PASS "SIP password for the second line"
-        fi
     fi
+}
 
-    echo; section "This server's place on your network"
-    if [ -n "$lan_ip" ]; then
-        info "This machine looks like it is ${lan_ip} on the network ${lan_net:-(unknown)}."
+ask_ata2() {
+    info "A second line lets two modems call at the same time. One computer can join"
+    info "both calls into one faster connection (multilink); for that, callers must"
+    info "also be on your local network (see how callers get online). A PAP2 has two"
+    info "phone sockets."
+    ask_yes USE_ATA2 "Add a second local line?" "${USE_ATA2:-n}"
+    ATA2_PASS_MADE=n
+    if [ "$USE_ATA2" = y ]; then
+        while true; do
+            ask_check ATA2_USER "SIP username for the second line" "${ATA2_USER:-modem2}" '^[A-Za-z0-9_.-]{1,32}$' \
+                "Use letters, digits, '.', '_' or '-' in the username."
+            [ "$ATA2_USER" = "$ATA_USER" ] || break
+            warn "Each line needs a username of its own."; ATA2_USER=
+        done
+        [ -z "${ATA2_PASS:-}" ] && ATA2_PASS_MADE=y
+        ask_secret ATA2_PASS "SIP password for the second line"
+    fi
+}
+
+ask_network() {
+    find_network
+    if [ -n "$FOUND_IP" ]; then
+        info "This machine looks like it is ${FOUND_IP} on the network ${FOUND_NET:-(unknown)}."
         info "That is almost always right: just press Enter twice."
     else
         info "This machine's network address could not be found. Your router's list of"
         info "connected devices shows it, as does: ip -4 addr"
     fi
-    ask_check LAN_IP "This server's address on your network" "${LAN_IP:-$lan_ip}" "$IPV4" \
+    ask_check LAN_IP "This server's address on your network" "${LAN_IP:-$FOUND_IP}" "$IPV4" \
         "Type an IPv4 address, such as 192.168.1.50."
     hint "The network is written as its first address and its size: 192.168.1.0/24"
     hint "covers every address from 192.168.1.0 to 192.168.1.255."
     local net_q="Your local network"
     [ "$USE_ATA" = y ] && net_q="Your local network (only devices on it may log in as the ATA)"
-    ask_check LAN_NET "$net_q" "${LAN_NET:-${lan_net:-192.168.1.0/24}}" "$CIDR" \
+    ask_check LAN_NET "$net_q" "${LAN_NET:-${FOUND_NET:-192.168.1.0/24}}" "$CIDR" \
         "Type a network with its size, such as 192.168.1.0/24."
+}
 
-    echo; section "A phone number from a SIP provider"
+ask_trunk() {
     info "A SIP provider is a company that sells phone numbers that ring over the"
     info "internet (SignalWire, Callcentric and many others). With one, anyone can dial"
     info "this server from an ordinary phone line, anywhere."
@@ -451,29 +484,30 @@ questions() {
                 ask_yes TRUNK_SRTP "Does the provider encrypt the sound (SRTP)?" "${TRUNK_SRTP:-n}"
                 ;;
         esac
-        if private_ip "$LAN_IP"; then
-            local pub_def=${PUBLIC_IP-}
-            if [ -z "$pub_def" ]; then
-                info "Looking up this network's public address..."
-                pub_def=$(detect_public_ip || true)
-            fi
-            info "This server is behind a router, so the provider has to be told your"
-            info "internet (public) address. The one found is suggested: press Enter to use it."
-            hint "If your internet address changes now and then, a dynamic-DNS name such as"
-            hint "myhome.duckdns.org can be typed instead."
-            ask_check PUBLIC_IP "Public internet address" "$pub_def" "$IPV4|$HOST|^none$" \
-                "Type an IPv4 address such as 203.0.113.7, a host name, or none."
-        else
-            ask_check PUBLIC_IP "Public internet address (none if this server has its own)" "${PUBLIC_IP:-none}" "$IPV4|$HOST|^none$" \
-                "Type an IPv4 address, a host name, or none."
-        fi
-        [ "$PUBLIC_IP" = none ] && PUBLIC_IP=""
-        info "Every call to your provider number will be answered by this server."
-    else
-        PUBLIC_IP=""
     fi
+}
 
-    echo; section "Ports"
+ask_public() {
+    if private_ip "$LAN_IP"; then
+        local pub_def=${PUBLIC_IP-}
+        if [ -z "$pub_def" ]; then
+            info "Looking up this network's public address..."
+            pub_def=$(detect_public_ip || true)
+        fi
+        info "This server is behind a router, so the provider has to be told your"
+        info "internet (public) address. The one found is suggested: press Enter to use it."
+        hint "If your internet address changes now and then, a dynamic-DNS name such as"
+        hint "myhome.duckdns.org can be typed instead."
+        ask_check PUBLIC_IP "Public internet address" "$pub_def" "$IPV4|$HOST|^none$" \
+            "Type an IPv4 address such as 203.0.113.7, a host name, or none."
+    else
+        ask_check PUBLIC_IP "Public internet address (none if this server has its own)" "${PUBLIC_IP:-none}" "$IPV4|$HOST|^none$" \
+            "Type an IPv4 address, a host name, or none."
+    fi
+    if [ "$PUBLIC_IP" = none ]; then PUBLIC_IP=""; fi
+}
+
+ask_ports() {
     SIP_PORT=${SIP_PORT:-5060}; RTP_START=${RTP_START:-10000}; PACER_PORT=${PACER_PORT:-9310}
     derive_ports
     info "The server uses these network ports (numbered doors on this machine):"
@@ -489,16 +523,23 @@ questions() {
         warn "$problem"
         keep=n
     fi
-    while [ "$keep" = n ]; do
+    [ "$keep" = y ] || change_ports
+}
+
+change_ports() {
+    local problem=x
+    while [ -n "$problem" ]; do
         ask_check SIP_PORT "SIP port (UDP)" "$SIP_PORT" '^[0-9]+$' "Type a port number."
         ask_check RTP_START "First call audio port (UDP; 100 are used)" "$RTP_START" '^[0-9]+$' "Type a port number."
         ask_check PACER_PORT "First internal port (TCP; 2 are used)" "$PACER_PORT" '^[0-9]+$' "Type a port number."
         problem=$(ports_problem || true)
-        if [ -z "$problem" ]; then keep=y; else warn "$problem"; fi
+        [ -z "$problem" ] || warn "$problem"
     done
     derive_ports
+}
 
-    echo; section "Modem modes"
+ask_modes() {
+    local keep
     info "The everyday modes (V.90 56k, V.34 33.6k, V.32bis, V.22bis, V.23, V.21, HST"
     info "and Bell 103, 212A and 202) are always on. These extras can be switched on or off:"
     X2=${X2:-y}; K56=${K56:-n}; PCM_UP=${PCM_UP:-y}; QC=${QC:-y}; V8BIS=${V8BIS:-n}
@@ -524,9 +565,9 @@ questions() {
     else
         pick_one_56k
     fi
+}
 
-    echo; section "How callers get online"
-    ask_lan
+ask_login() {
     info "Once a modem connects, the caller's computer starts its internet connection"
     info "(PPP), which can ask for a username and password."
     if [ "$PPP_LAN" = y ]; then
@@ -556,14 +597,47 @@ questions() {
     else
         PPP_USER=; PPP_PASSWORD=
     fi
+}
 
-    echo; section "Call recording"
+ask_recording() {
     info "The server can keep the sound of every call, in deploy/recordings: useful to"
     info "find out why a call went wrong. It takes about 3 MB for each minute, nothing"
     info "is deleted by itself, and it stops recording when the disk is nearly full."
     info "Many places require you to tell callers that they are recorded, and what a"
     info "caller sends (passwords too) can be worked out from a recording."
     ask_yes RECORD "Record calls?" "${RECORD:-n}"
+}
+
+questions() {
+    SECTION=0
+    section "A local ATA line"
+    ask_ata
+    if [ "$USE_ATA" = y ]; then echo; ask_ata2; fi
+
+    echo; section "This server's place on your network"
+    ask_network
+
+    echo; section "A phone number from a SIP provider"
+    ask_trunk
+    if [ "$USE_TRUNK" = y ]; then
+        ask_public
+        info "Every call to your provider number will be answered by this server."
+    else
+        PUBLIC_IP=""
+    fi
+
+    echo; section "Ports"
+    ask_ports
+
+    echo; section "Modem modes"
+    ask_modes
+
+    echo; section "How callers get online"
+    ask_lan
+    ask_login
+
+    echo; section "Call recording"
+    ask_recording
 
     if can_autoupdate; then
         echo; section "Automatic updates"
@@ -756,11 +830,11 @@ cmd_user() {
             [[ $name =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] \
                 || die "Use letters, digits, '.', '_', '@' or '-' in the username."
             if [ "$PPP_LOGIN" = y ] && [ "$name" = "$PPP_USER" ]; then
-                die "$name is the login chosen in setup. To change it, run $CMD and choose b."
+                die "$name is the login chosen in setup. To change it: $CMD, then User Config."
             fi
             if [ -n "$address" ] && [ "$address" != any ]; then
-                on_lan || die "Callers have addresses of their own only on your local network. Run $CMD
-       and choose b to put them there."
+                on_lan || die "Callers have addresses of their own only on your local network. To put
+       them there: $CMD ppp lan"
                 [[ $address =~ $IPV4 ]] && in_net "$address" "$LAN_NET" && [ "$address" != "$LAN_IP" ] \
                     || die "$address is not a free address in your local network, $LAN_NET."
                 for yn in $(user_names); do
@@ -826,8 +900,8 @@ Only with callers on your local network:
     elif "${DOCKER[@]}" exec v90modem-answerer sh -c 'grep -q v90-ppp /proc/mounts && test -f ppp_users.py' 2>/dev/null; then
         info "It counts from the next call on."
     else
-        warn "The running server is from before there were several users. Run $CMD and"
-        warn "choose a to rebuild it; until then this has no effect."
+        warn "The running server is from before there were several users. To rebuild it:"
+        warn "$CMD rebuild. Until then this has no effect."
     fi
 }
 
@@ -869,6 +943,11 @@ permit=$LAN_NET
 EOF
 }
 
+# What is saved in settings.env (and AUTO_UPDATE, which works by itself).
+SETTING_NAMES=(LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS USE_ATA2 ATA2_USER ATA2_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST
+    TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS
+    PPP_LOGIN PPP_USER PPP_PASSWORD PPP_LAN PPP_LAN_POOL PPP_LAN_DNS RECORD)
+
 write_configs() {
     umask 077
     mkdir -p "$GEN" "$DEPLOY/logs"
@@ -878,9 +957,7 @@ write_configs() {
 
     # Saved answers, for the next run.
     {
-        for v in LAN_IP LAN_NET PUBLIC_IP USE_ATA ATA_USER ATA_PASS USE_ATA2 ATA2_USER ATA2_PASS MODEM_NUMBER USE_TRUNK TRUNK_HOST \
-                 TRUNK_USER TRUNK_AUTH_USER TRUNK_PASS TRUNK_REGISTER TRUNK_SRTP TRUNK_PROVIDER SIP_PORT RTP_START PACER_PORT X2 K56 PCM_UP QC V8BIS \
-                 PPP_LOGIN PPP_USER PPP_PASSWORD PPP_LAN PPP_LAN_POOL PPP_LAN_DNS RECORD AUTO_UPDATE; do
+        for v in "${SETTING_NAMES[@]}" AUTO_UPDATE; do
             printf '%s=%q\n' "$v" "${!v-}"
         done
     } > "$SETTINGS"
@@ -1102,7 +1179,7 @@ check() {
         if echo "$reg" | grep -q Registered; then good "Logged in to the SIP provider."
         else
             warn "Not logged in to the SIP provider yet. Check its server name, username and"
-            warn "password (run $CMD again and choose b to retype them)."
+            warn "password (to retype them: $CMD, then SIP Config)."
             ok=0
         fi
     fi
@@ -1125,7 +1202,7 @@ instructions() {
         if [ "${ATA_PASS_MADE:-n}" = y ] && [ "$when" != again ]; then
             ata_row "Password" "$ATA_PASS   <- made up for you: write it down"
         else
-            ata_row "Password" "the one you chose ($CMD status --show-password shows it)"
+            ata_row "Password" "the one you chose ($(if [ "$IN_MENU" = y ]; then echo "SIP Config shows it"; else echo "$CMD status --show-password shows it"; fi))"
         fi
         if [ "$USE_ATA2" = y ]; then
             ata_row "Second line: User ID" "$ATA2_USER (the rest is the same)"
@@ -1172,11 +1249,12 @@ instructions() {
         info "   Each caller gets one of the addresses $PPP_LAN_POOL. To give"
         info "   someone always the same one: $CMD user address NAME ADDRESS."
     fi
+    [ "$IN_MENU" = n ] || return 0
     echo
     bold "Useful commands"
     row "  $CMD status" "is it running? recent calls"
     row "  $CMD logs" "watch calls as they happen"
-    row "  $CMD" "change settings"
+    row "  $CMD" "the menu: change settings, users and more"
     if can_autoupdate; then row "  $CMD update" "update now"; fi
     row "  $CMD help" "all the commands"
 }
@@ -1375,6 +1453,7 @@ finish_update() {
             if compose up -d --force-recreate && parts_up; then
                 drop_faxd
                 rm -f "$GEN/update.failed" "$GEN/ppp/users"
+                save_stamp
                 good "Updated."
                 return 0
             fi
@@ -1394,73 +1473,89 @@ finish_update() {
 }
 
 cmd_setup() {
-    bold "V.90 modem server setup"
-    info "This sets up a dial-up server: modems call it and get online through it."
-    info "It runs in Docker."
-    echo
-    find_docker
     load_settings
-    OURS=$("${DOCKER[@]}" ps -q --filter name=^v90modem-asterisk$ 2>/dev/null || true)
+    if ! is_set_up; then
+        bold "V.90 modem server setup"
+        info "This sets up a dial-up server: modems call it and get online through it."
+        info "It runs in Docker."
+        echo
+    fi
+    find_docker
+    our_ports
 
     if was_fax_only; then
         warn "This server was set up for faxes only. That is now a project of its own:"
         warn "  $FAX_URL"
         local yn; ask_yes yn "Turn this one into a modem server instead?" n
         [ "$yn" = y ] || { keep_fax_only; exit 0; }
+        LINE_MODE=
     fi
 
     if was_bbs; then
         warn "$BBS_GONE"
         warn "Callers get the internet (PPP) from now on. Your own files in deploy/bbs stay."
-        echo
+        if is_set_up; then pause; fi
         SERVICE=ppp
     fi
 
-    local again=n
-    if [ -f "$SETTINGS" ] && [ -n "${LAN_IP:-}" ] && [ -n "${LAN_NET:-}" ] && [ -n "${SIP_PORT:-}" ] \
-        && [ -n "${RTP_START:-}" ] && [ -n "${PACER_PORT:-}" ] && [ -n "${USE_ATA:-}" ] && [ -n "${USE_TRUNK:-}" ]; then
-        derive_ports
-        bold "This server has been set up before, with these settings:"
-        summary
-        echo
-        info "a) Keep these settings: rebuild and start, with no questions"
-        info "b) Change settings: go through the questions again (your saved answers are"
-        info "   the suggestions, so Enter keeps each one)"
-        info "Shorter ways: $CMD ppp lan or $CMD ppp slirp for how callers"
-        info "get online; $CMD apply after editing settings.env yourself."
-        local k; ask_choice k "Type a or b" a a b
-        [ "$k" = a ] && again=y
-        echo
-    fi
-    if [ "$again" = n ]; then
-        bold "How this works"
-        info "1. A few questions (a few minutes)."
-        info "   - Press Enter to take the suggestion shown in [brackets]."
-        info "   - [Y/n] means Enter is yes; [y/N] means Enter is no."
-        info "   - A mistyped answer is simply asked again."
-        info "   - Ctrl-C quits at any time; nothing is changed until you confirm."
-        info "2. You check a summary and confirm."
-        info "3. It builds and starts the server, then shows what to do next."
-        echo
-        info "Good to have at hand:"
-        info "  - for a SIP provider: your account's SIP server, username and password"
-        info "  - for an ATA: access to its settings page (you type the server's details"
-        info "    into it at the end)"
-        echo
-        questions
-        summary
-        echo
-        info "Nothing has been changed yet."
-        local go; ask_yes go "Save these settings, then build and start the server?" y
-        [ "$go" = y ] || { info "Nothing changed. Run $CMD again whenever you like."; exit 0; }
-    else
-        local problem; problem=$(ports_problem || true)
-        [ -z "$problem" ] || die "$problem
-       Run $CMD again and choose b to pick other ports."
-        (umask 077; start_users)
-        check_lan
-    fi
+    if is_set_up; then cmd_menu; return 0; fi
 
+    bold "How this works"
+    info "1. A few questions (a few minutes)."
+    info "   - Press Enter to take the suggestion shown in [brackets]."
+    info "   - [Y/n] means Enter is yes; [y/N] means Enter is no."
+    info "   - A mistyped answer is simply asked again."
+    info "   - Ctrl-C quits at any time; nothing is changed until you confirm."
+    info "2. You check a summary and confirm."
+    info "3. It builds and starts the server, then shows what to do next."
+    echo
+    info "Good to have at hand:"
+    info "  - for a SIP provider: your account's SIP server, username and password"
+    info "  - for an ATA: access to its settings page (you type the server's details"
+    info "    into it at the end)"
+    echo
+    questions
+    summary
+    echo
+    info "Nothing has been changed yet."
+    local go; ask_yes go "Save these settings, then build and start the server?" y
+    [ "$go" = y ] || { info "Nothing changed. Run $CMD again whenever you like."; exit 0; }
+    build_server
+    apply_autoupdate
+    instructions
+    echo
+    info "Run $CMD again at any time: it opens a menu to change things."
+}
+
+# Every answer that a server cannot do without is there.
+is_set_up() {
+    [ -f "$SETTINGS" ] && [ -n "${LAN_IP:-}" ] && [ -n "${LAN_NET:-}" ] && [ -n "${SIP_PORT:-}" ] \
+        && [ -n "${RTP_START:-}" ] && [ -n "${PACER_PORT:-}" ] && [ -n "${USE_ATA:-}" ] && [ -n "${USE_TRUNK:-}" ]
+}
+
+# A fingerprint of the code the server is made of. The one of the last build is
+# kept, to notice that an installer has put newer code here since.
+code_stamp() {
+    (cd "$ROOT" && LC_ALL=C find setup.sh Dockerfile CMakeLists.txt deploy/compose*.yaml deploy/asterisk scripts server-files src third_party \
+        \( -name target -o -name __pycache__ -o -name build \) -prune -o -type f ! -name '*.so' ! -name '*.log' ! -name '*.db' -print0 2>/dev/null \
+        | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64) || true
+}
+code_is_new() { [ "$(cat "$GEN/built" 2>/dev/null || true)" != "$(code_stamp)" ]; }
+save_stamp() { code_stamp > "$GEN/built"; }
+
+# Asks first when starting anew would end someone's call.
+may_end_calls() {
+    local n yn
+    n=$(calls_now || true)
+    [ -n "$n" ] && [ "$n" != 0 ] || return 0
+    warn "There is a call on now, and this ends it."
+    ask_yes yn "Go on?" n
+    [ "$yn" = y ]
+}
+
+# Save the settings, build the server and start it.
+build_server() {
+    may_end_calls || { info "Nothing changed on the running server."; exit 0; }
     STAGE="saving the settings"
     write_configs
     drop_faxd
@@ -1473,11 +1568,12 @@ cmd_setup() {
     STAGE="building"
     kernel_ppp
     compose build || die "The build failed. The messages just above say why (most often: no internet
-       connection, or a full disk). Your answers are saved: fix that, run $CMD
-       again and choose a."
+       connection, or a full disk). Your answers are saved: fix that, and run $CMD
+       again."
     echo; bold "Starting the server"
     STAGE="starting"
     compose up -d --force-recreate || die "The server would not start (see the messages above, or $CMD logs)."
+    save_stamp
     info "Waiting for it to come up..."
     wait_ready || warn "Asterisk is slow to start."
     sleep 3
@@ -1489,20 +1585,26 @@ cmd_setup() {
         echo; warn "The server is running, but something above needs a look."
         warn "$CMD logs shows what each part is doing (Ctrl-C stops watching)."
     fi
-    apply_autoupdate
-    instructions
+}
+
+cmd_rebuild() {
+    local problem
+    [ $# = 0 ] || die "Type: $CMD rebuild"
+    load_settings
+    is_set_up || die "Not set up yet. Run $CMD first."
+    ! was_fax_only || die "This server was set up for faxes only. Run $CMD."
+    ! was_bbs || die "$BBS_GONE Run $CMD."
+    find_docker; derive_ports; our_ports
+    (umask 077; start_users)
+    problem=$(settings_problem); [ -z "$problem" ] || die "$problem"
+    build_server
 }
 
 # Use the settings as they are now, without questions or a build.
 apply_settings() {
-    local n yn image=v90modem-answerer
-    "${DOCKER[@]}" image inspect "$image" >/dev/null 2>&1 || die "The server has not been built yet: run $CMD and choose a."
-    n=$(calls_now || true)
-    if [ -n "$n" ] && [ "$n" != 0 ]; then
-        warn "There is a call on now, and this ends it."
-        ask_yes yn "Go on?" n
-        [ "$yn" = y ] || { info "Nothing changed on the running server."; exit 0; }
-    fi
+    local image=v90modem-answerer
+    "${DOCKER[@]}" image inspect "$image" >/dev/null 2>&1 || die "The server has not been built yet: $CMD rebuild"
+    may_end_calls || { info "Nothing changed on the running server."; exit 0; }
     kernel_ppp
     STAGE="saving the settings"
     write_configs
@@ -1510,6 +1612,7 @@ apply_settings() {
         info "The running version is too old for this, so the new one is built first."
         STAGE="building"
         compose build || die "The build failed (see the messages above)."
+        save_stamp
     fi
     STAGE="starting"
     compose up -d --force-recreate --no-build || die "The server would not start (see the messages above, or $CMD logs)."
@@ -1578,9 +1681,7 @@ cmd_ppp() {
     echo; ppp_now
 }
 
-cmd_status() {
-    find_docker; need_setup; load_settings
-    derive_ports
+show_status() {
     bold "Parts of the server"; compose ps
     echo; bold "Phone connections"
     "${DOCKER[@]}" exec v90modem-asterisk asterisk -rx "pjsip show contacts" 2>/dev/null | grep -E 'Contact:' \
@@ -1590,21 +1691,465 @@ cmd_status() {
     echo; bold "Recent modem calls (last 24 hours)"
     "${DOCKER[@]}" logs --since 24h v90modem-answerer 2>&1 | grep -E 'DATA MODE|call summary' | tail -10 \
         || info "(none)"
-    if [ "${1-}" = --show-password ]; then
-        echo; bold "Passwords"
-        if [ "${USE_ATA:-n}" = y ]; then row "ATA password" "$ATA_PASS"; fi
-        if [ "${USE_ATA:-n}" = y ] && [ "$USE_ATA2" = y ]; then row "Second line" "$ATA2_PASS"; fi
-        if [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
-        if [ "${USE_ATA:-n}" != y ] && [ "${PPP_LOGIN:-n}" != y ]; then info "(no passwords to show)"; fi
-    fi
+}
+
+show_passwords() {
+    bold "Passwords"
+    if [ "${USE_ATA:-n}" = y ]; then row "ATA password" "$ATA_PASS"; fi
+    if [ "${USE_ATA:-n}" = y ] && [ "$USE_ATA2" = y ]; then row "Second line" "$ATA2_PASS"; fi
+    if [ "${PPP_LOGIN:-n}" = y ]; then row "Dial-up login" "$PPP_USER / $PPP_PASSWORD"; fi
+    if [ "${USE_ATA:-n}" != y ] && [ "${PPP_LOGIN:-n}" != y ]; then info "(no passwords to show)"; fi
+}
+
+cmd_status() {
+    find_docker; need_setup; load_settings
+    derive_ports
+    show_status
+    if [ "${1-}" = --show-password ]; then echo; show_passwords; fi
     instructions again
 }
+
+# --- the menu ---------------------------------------------------------------
+
+# What a server that is set up already shows, in the manner of a BBS. Settings
+# changed here wait until they are applied, all with one restart. Users, and
+# what is under Server Control, change at once.
+
+settings_now() { local v; for v in "${SETTING_NAMES[@]}"; do printf '%s=%q\n' "$v" "${!v-}"; done; }
+settings_saved() { (unset "${SETTING_NAMES[@]}"; load_settings; settings_now); }
+changed() { [ "$(settings_now)" != "$SAVED" ]; }
+
+# What keeps the server from working with these settings, if anything.
+settings_problem() {
+    if [ "$USE_ATA" != y ] && [ "$USE_TRUNK" != y ]; then
+        echo "Calls need a way in: turn on the local line or a SIP provider (SIP Config)."; return; fi
+    if [ "$USE_ATA" = y ] && { [ -z "${ATA_USER:-}" ] || [ -z "${ATA_PASS:-}" ] || [ -z "${MODEM_NUMBER:-}" ]; }; then
+        echo "The local line needs a username, a password and a number (SIP Config)."; return; fi
+    if [ "$USE_TRUNK" = y ] && { [ -z "${TRUNK_HOST:-}" ] || [ -z "${TRUNK_USER:-}" ] || [ -z "${TRUNK_PASS:-}" ]; }; then
+        echo "The SIP provider needs a server, a username and a password (SIP Config)."; return; fi
+    local problem; problem=$(ports_problem || true)
+    if [ -n "$problem" ]; then echo "$problem (Network Config)"; return; fi
+    lan_problem
+}
+
+BAR=══════════════════════════════════════════════════════════════════
+THIN=──────────────────────────────────────────────────────────────────
+NOTE=       # shown once, above the question
+
+# screen "Title": a clean screen with the title in a box
+screen() {
+    if [ -t 1 ]; then printf '\033[H\033[2J'; else echo; fi
+    printf '%s╔%s╗\n║%s  %-34s%28s  %s║\n╚%s╝%s\n' "$C_C" "$BAR" "$C_0$C_B" "$1" "V.90 MODEM SERVER" "$C_0$C_C" "$BAR" "$C_0"
+}
+rule() { printf ' %s%s%s\n' "$C_C" "$THIN" "$C_0"; }
+# item KEY "Name" "how it is now"
+item() { local now=${3-}; printf '   %s[%s]%s %-22s %s%s%s\n' "$C_C$C_B" "$1" "$C_0" "$2" "$C_D" "${now:0:46}" "$C_0"; }
+
+# The line to choose on: menu_key VAR
+menu_key() {
+    local _k
+    rule
+    if [ -n "$NOTE" ]; then warn "$NOTE"; NOTE=; fi
+    if changed; then warn "You have changes that are not in use yet. A in the main menu applies them."; fi
+    read -r -p "  Your choice: " _k || no_input
+    _k=${_k//[[:space:]]/}
+    printf -v "$1" '%s' "${_k,,}"
+}
+no_such() { if [ -n "$1" ]; then NOTE="There is no $1 here."; fi; }
+pause() { echo; read -r -p "  Press Enter to go on " _ || no_input; }
+
+# Do one thing outside the menu, so that a mistake or Ctrl-C there comes back
+# to it. PART is how it ended.
+run_part() {
+    echo
+    trap - ERR; trap : INT; set +e
+    (
+        IN_PART=y; STAGE=asking
+        trap on_interrupt INT; trap 'on_error $LINENO' ERR; set -e
+        "$@"
+    )
+    PART=$?
+    show_typing
+    set -e; trap 'on_error $LINENO' ERR; trap on_interrupt INT
+}
+
+server_state() {
+    local up n
+    up=$("${DOCKER[@]}" inspect -f '{{.State.Running}}' v90modem-asterisk v90modem-pacer v90modem-answerer 2>/dev/null | grep -c true || true)
+    case $up in
+        3)  n=$(calls_now || true)
+            case ${n:-?} in
+                0) echo "${C_G}running${C_0}, no calls now" ;;
+                1) echo "${C_G}running${C_0}, 1 call now" ;;
+                '?') echo "${C_Y}starting${C_0}" ;;
+                *) echo "${C_G}running${C_0}, $n calls now" ;;
+            esac ;;
+        0)  echo "${C_R}stopped${C_0} (start it in Server Control)" ;;
+        *)  echo "${C_Y}only partly running${C_0} (see Status)" ;;
+    esac
+}
+
+provider_name() {
+    case ${TRUNK_PROVIDER:-} in signalwire) echo SignalWire ;; callcentric) echo Callcentric ;; *) echo "$TRUNK_HOST" ;; esac
+}
+sip_now() {
+    local t=
+    if [ "$USE_ATA" = y ]; then t="ATA"; [ "$USE_ATA2" != y ] || t="ATA (2 lines)"; fi
+    if [ "$USE_TRUNK" = y ]; then t="${t:+$t, }$(provider_name)"; fi
+    echo "${t:-none}"
+}
+modes_now() {
+    local t=
+    [ "$X2" != y ] || t+=", x2"
+    [ "$K56" != y ] || t+=", K56flex"
+    [ "$PCM_UP" != y ] || t+=", PCM upstream"
+    [ "$QC" != y ] || t+=", Quick Connect"
+    [ "$V8BIS" != y ] || t+=", V.8bis"
+    t=${t#, }; echo "${t:-none of the extras}"
+}
+users_now() {
+    local n; n=$(user_count)
+    if [ "$PPP_LOGIN" = y ]; then n=$((n + 1)); fi
+    case $n in 0) echo "no login needed" ;; 1) echo "1 user" ;; *) echo "$n users" ;; esac
+}
+
+cmd_menu() {
+    local k
+    IN_MENU=y
+    derive_ports
+    (umask 077; start_users)
+    SAVED=$(settings_saved)
+    if code_is_new; then
+        screen "Welcome back"
+        echo
+        info "The code here has not been built yet, or is newer than the server that runs."
+        local yn; ask_yes yn "Build it and start it now, with your saved settings?" y
+        if [ "$yn" = y ]; then
+            run_part menu_build
+            pause
+        else NOTE="The new code is not in use yet: Server Control, Rebuild."; fi
+    fi
+    while true; do
+        screen "Main Menu"
+        printf '\n   Server  %s\n' "$(server_state)"
+        if [ "$USE_ATA" = y ]; then printf '   Dial    %s on the local line\n' "$MODEM_NUMBER"; fi
+        if [ "$USE_TRUNK" = y ]; then printf '   Dial    your %s number (%s)\n' "$(provider_name)" "$TRUNK_USER"; fi
+        echo
+        item M "Modem Config" "$(modes_now)"
+        item S "SIP Config" "$(sip_now)"
+        item I "Internet Config" "$(if on_lan; then echo "on your local network"; else echo "through this server"; fi)"
+        item U "User Config" "$(users_now)"
+        item N "Network Config" "$LAN_IP, SIP port $SIP_PORT"
+        item R "Recording" "$(onoff "$RECORD")"
+        echo
+        item T "Status" "what is running, recent calls"
+        item L "Live Log" "watch calls as they happen"
+        item H "How to Connect" "what to type into the ATA and the PC"
+        item C "Server Control" "restart, stop, update and more"
+        echo
+        if changed; then
+            item A "Apply Changes" "use them now (restarts the server)"
+            item X "Undo Changes" "back to what is in use"
+        fi
+        item Q "Quit"
+        menu_key k
+        case $k in
+            m) menu_modem ;;
+            s) menu_sip ;;
+            i) menu_internet ;;
+            u) menu_users ;;
+            n) menu_network ;;
+            r) menu_recording ;;
+            t) screen "Status"; run_part show_status; pause ;;
+            l) screen "Live Log"; run_part cmd_logs ;;
+            h) screen "How to Connect"; if changed; then echo; warn "This goes by the changes you have not applied yet."; fi
+               instructions again; pause ;;
+            c) menu_control ;;
+            a) if changed; then menu_apply; else NOTE="There is nothing to apply."; fi ;;
+            x) if changed; then menu_undo; else NOTE="There is nothing to undo."; fi ;;
+            q)  menu_quit
+                if [ "$LEAVE" = y ]; then break; fi ;;
+            *) no_such "$k" ;;
+        esac
+    done
+    echo; info "Goodbye! Run $CMD to come back."
+    printf '\n  %sNO CARRIER%s\n' "$C_D" "$C_0"
+}
+
+menu_build() {
+    local problem; problem=$(settings_problem)
+    [ -z "$problem" ] || die "$problem"
+    build_server
+    apply_autoupdate
+}
+
+menu_apply() {
+    local yn problem
+    screen "Apply Changes"
+    problem=$(settings_problem)
+    if [ -n "$problem" ]; then echo; warn "$problem"; pause; return 0; fi
+    summary; echo
+    ask_yes yn "Use these settings now? It restarts the server." y
+    [ "$yn" = y ] || return 0
+    if code_is_new; then run_part build_server; else run_part apply_settings; fi
+    SAVED=$(settings_saved)
+    our_ports
+    if changed; then echo; warn "The changes are still waiting."
+    elif [ "$PART" = 0 ]; then echo; good "Your changes are in use."
+    else echo; warn "Your changes are saved, but the server did not start with them."; fi
+    pause
+}
+
+menu_undo() {
+    unset "${SETTING_NAMES[@]}"
+    load_settings; derive_ports
+    NOTE="Your changes are undone."
+}
+
+# LEAVE is y when there is nothing more to do here.
+menu_quit() {
+    local k=d
+    if changed; then
+        echo
+        info "a) Apply your changes   d) drop them and quit   b) back to the menu"
+        ask_choice k "There are changes that are not in use yet" b a d b
+    fi
+    LEAVE=n
+    case $k in
+        a) menu_apply; if ! changed; then LEAVE=y; fi ;;
+        d) LEAVE=y ;;
+    esac
+}
+
+menu_modem() {
+    local k
+    while true; do
+        screen "Modem Config"
+        echo
+        info "Always on: V.90, V.34, V.32bis, V.22bis, V.23, V.21, HST, Bell 103/212A/202"
+        info "Type a number to switch one of these on or off:"
+        echo
+        item 1 "x2" "$(onoff "$X2")   U.S. Robotics 56k"
+        item 2 "K56flex" "$(onoff "$K56")   Rockwell/Lucent (experimental)"
+        item 3 "V.92 PCM upstream" "$(onoff "$PCM_UP")   faster uploads (experimental)"
+        item 4 "V.92 Quick Connect" "$(onoff "$QC")   faster repeat calls"
+        item 5 "V.8bis answering" "$(onoff "$V8BIS")   (experimental)"
+        echo
+        item 6 "Recommended" "x2, PCM upstream and Quick Connect"
+        item B "Back"
+        menu_key k
+        case $k in
+            1) flip X2; if [ "$X2$K56" = yy ]; then K56=n; NOTE="K56flex is off now: only one of x2 and K56flex can be on."; fi ;;
+            2) flip K56; if [ "$X2$K56" = yy ]; then X2=n; NOTE="x2 is off now: only one of x2 and K56flex can be on."; fi ;;
+            3) flip PCM_UP ;;
+            4) flip QC ;;
+            5) flip V8BIS ;;
+            6) X2=y; K56=n; PCM_UP=y; QC=y; V8BIS=n ;;
+            b|q) return 0 ;;
+            *) no_such "$k" ;;
+        esac
+    done
+}
+flip() { if [ "${!1}" = y ]; then printf -v "$1" n; else printf -v "$1" y; fi; }
+
+menu_sip() {
+    local k
+    while true; do
+        screen "SIP Config"
+        echo
+        info "How calls reach this server."
+        echo
+        item 1 "Local line (ATA)" "$(if [ "$USE_ATA" = y ]; then echo "$ATA_USER, dials $MODEM_NUMBER"; else echo off; fi)"
+        item 2 "Second local line" "$(if [ "$USE_ATA" = y ] && [ "$USE_ATA2" = y ]; then echo "$ATA2_USER"; else echo off; fi)"
+        item 3 "SIP provider" "$(if [ "$USE_TRUNK" = y ]; then echo "$(provider_name), $TRUNK_USER"; else echo off; fi)"
+        echo
+        item 4 "Show the passwords" "of the local lines"
+        item B "Back"
+        menu_key k
+        case $k in
+            1)  screen "Local line (ATA)"; echo; ask_ata
+                if [ "$USE_ATA" != y ] && [ "$USE_TRUNK" != y ]; then
+                    USE_ATA=y; NOTE="Calls need a way in: set up a SIP provider before turning this off."; fi ;;
+            2)  if [ "$USE_ATA" = y ]; then screen "Second local line"; echo; ask_ata2
+                else NOTE="Turn on the first local line before the second."; fi ;;
+            3)  screen "SIP provider"; echo; ask_trunk
+                if [ "$USE_TRUNK" = y ]; then ask_public; else PUBLIC_IP=; fi ;;
+            4)  screen "Passwords"; echo
+                if [ "$USE_ATA" = y ]; then
+                    row "$ATA_USER" "$ATA_PASS"
+                    if [ "$USE_ATA2" = y ]; then row "$ATA2_USER" "$ATA2_PASS"; fi
+                else info "(no local line)"; fi
+                pause ;;
+            b|q) return 0 ;;
+            *) no_such "$k" ;;
+        esac
+    done
+}
+
+menu_internet() {
+    local k
+    while true; do
+        screen "Internet Config"
+        echo
+        info "How callers get online once their modem has connected."
+        echo
+        item 1 "Through this server" "$(on_lan || echo "<- in use  ")hidden, simplest (SLiRP)"
+        if can_lan; then
+            item 2 "On your local network" "$(! on_lan || echo "<- in use  ")LAN games, multilink (pppd)"
+            if on_lan; then
+                echo
+                item 3 "Callers' addresses" "$PPP_LAN_POOL"
+                item 4 "DNS server for callers" "$PPP_LAN_DNS"
+            fi
+        fi
+        item B "Back"
+        menu_key k
+        case $k in
+            1)  PPP_LAN=n ;;
+            2)  if can_lan; then
+                    if [ -z "$PPP_LAN_POOL" ]; then screen "Callers' addresses"; echo; ask_pool; fi
+                    PPP_LAN=y
+                    if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 0 ]; then
+                        NOTE="Callers must log in for this: add a user in User Config."; fi
+                else no_such "$k"; fi ;;
+            3)  if on_lan; then screen "Callers' addresses"; echo; ask_pool; else no_such "$k"; fi ;;
+            4)  if on_lan; then screen "DNS server for callers"; echo
+                    ask_check PPP_LAN_DNS "DNS server" "$PPP_LAN_DNS" "$IPV4" "Type an IPv4 address, such as 1.1.1.1."
+                else no_such "$k"; fi ;;
+            b|q) return 0 ;;
+            *) no_such "$k" ;;
+        esac
+    done
+}
+
+menu_users() {
+    local k name address u
+    while true; do
+        screen "User Config"
+        echo
+        if [ "$PPP_LOGIN" = y ]; then printf '     %-24s %s\n' "$PPP_USER" "main login"; fi
+        for u in $(user_names); do printf '     %-24s %s\n' "$u" "$(user_address "$u")"; done
+        if [ "$PPP_LOGIN" != y ] && [ "$(user_count)" = 0 ]; then
+            if on_lan; then info "No users yet, and callers on your local network must log in."
+            else info "No users: anyone who calls gets online without a login."; fi
+        fi
+        echo
+        item 1 "Add a user"
+        item 2 "Change a password"
+        item 3 "Remove a user"
+        if on_lan; then item 4 "Fixed address" "always the same address for a user"; fi
+        item 5 "Main login" "$(if [ "$PPP_LOGIN" = y ]; then echo "on"; else echo off; fi)"
+        item B "Back"
+        echo
+        hint "1 to $(if on_lan; then echo 4; else echo 3; fi) count from the next call, with no restart. 5 waits until you apply it."
+        menu_key k
+        case $k in
+            1)  ask_user name "Name of the new user" || continue
+                run_part cmd_user add "$name"; pause ;;
+            2|3)
+                ask_user name "Which user" || continue
+                if [ "$PPP_LOGIN" = y ] && [ "$name" = "$PPP_USER" ]; then
+                    NOTE="$name is the main login: choose 5 to change it or turn it off."; continue; fi
+                run_part cmd_user "$([ "$k" = 2 ] && echo password || echo remove)" "$name"; pause ;;
+            4)  if ! on_lan; then no_such "$k"; continue; fi
+                if [[ $'\n'$SAVED$'\n' != *$'\nPPP_LAN=y\n'* ]]; then
+                    NOTE="First apply that callers go on your local network."; continue; fi
+                ask_user name "Which user" || continue
+                ask address "Address (or any, for a free one)" any
+                run_part cmd_user address "$name" "$address"; pause ;;
+            5)  screen "Main login"; echo; ask_login ;;
+            b|q) return 0 ;;
+            *) no_such "$k" ;;
+        esac
+    done
+}
+# ask_user VAR "Question": false when none is typed
+ask_user() { ask "$1" "$2 (Enter: go back)" ""; [ -n "${!1}" ]; }
+
+menu_network() {
+    local k
+    while true; do
+        screen "Network Config"
+        echo
+        item 1 "This server" "$LAN_IP, network $LAN_NET"
+        if [ "$USE_TRUNK" = y ]; then item 2 "Public address" "${PUBLIC_IP:-none}"; fi
+        item 3 "Ports" "SIP $SIP_PORT, sound $RTP_START-$RTP_END"
+        item B "Back"
+        menu_key k
+        case $k in
+            1)  screen "This server"; echo; ask_network ;;
+            2)  if [ "$USE_TRUNK" = y ]; then screen "Public address"; echo; ask_public; else no_such "$k"; fi ;;
+            3)  screen "Ports"; echo
+                info "Change them only if another program needs one. If your router forwards"
+                info "them, or an ATA has the SIP port in it, change it there too."
+                change_ports ;;
+            b|q) return 0 ;;
+            *) no_such "$k" ;;
+        esac
+    done
+}
+
+menu_recording() {
+    screen "Recording"
+    echo
+    if [ -d "$DEPLOY/recordings" ]; then
+        info "Recordings so far: $(du -sh "$DEPLOY/recordings" 2>/dev/null | cut -f1 || true), in $DEPLOY/recordings"
+        echo
+    fi
+    ask_recording
+}
+
+menu_control() {
+    local k
+    while true; do
+        screen "Server Control"
+        printf '\n   Server  %s\n\n' "$(server_state)"
+        item 1 "Restart" "also starts it when it is stopped"
+        item 2 "Stop" "no calls are answered"
+        if [ -z "${V90_SETUP_CMD:-}" ]; then item 3 "Update" "to the newest version"; fi
+        if can_autoupdate; then item 4 "Automatic updates" "$(onoff "${AUTO_UPDATE:-n}")"; fi
+        item 5 "Rebuild" "build it again and start it"
+        item 6 "All the questions" "go through the whole setup again"
+        item 7 "Uninstall" "the settings stay"
+        item B "Back"
+        menu_key k
+        case $k in
+            1)  run_part menu_restart; pause ;;
+            2)  run_part menu_stop; pause ;;
+            3)  if [ -n "${V90_SETUP_CMD:-}" ]; then no_such "$k"; continue; fi
+                if changed; then NOTE="Apply or undo your changes first."; continue; fi
+                run_part cmd_update; pause
+                # The new version has a menu of its own.
+                exec bash "$ROOT/setup.sh" ;;
+            4)  if ! can_autoupdate; then no_such "$k"; continue; fi
+                run_part cmd_autoupdate "$([ "${AUTO_UPDATE:-n}" = y ] && echo off || echo on)"; pause
+                AUTO_UPDATE=$(load_settings; echo "$AUTO_UPDATE") ;;
+            5)  if changed; then NOTE="Apply or undo your changes first."; continue; fi
+                run_part menu_build; pause ;;
+            6)  screen "All the questions"
+                info "Enter keeps each answer. Nothing changes until you apply it."
+                k=${AUTO_UPDATE:-n}
+                questions
+                if [ "${AUTO_UPDATE:-n}" != "$k" ]; then
+                    run_part cmd_autoupdate "$([ "$AUTO_UPDATE" = y ] && echo on || echo off)"; pause; fi
+                NOTE="Done. A in the main menu applies what you changed."
+                return 0 ;;
+            7)  run_part cmd_uninstall
+                if ! "${DOCKER[@]}" container inspect v90modem-asterisk >/dev/null 2>&1; then exit 0; fi
+                pause ;;
+            b|q) return 0 ;;
+            *) no_such "$k" ;;
+        esac
+    done
+}
+menu_restart() { may_end_calls || { info "Nothing changed."; return 0; }; cmd_restart; }
+menu_stop() { may_end_calls || { info "Nothing changed."; return 0; }; cmd_stop; }
 
 usage() {
     bold "V.90 modem server: setup and control"
     echo
     local f='  %-36s %s\n'
-    printf "$f" "$CMD" "set up, or change settings (and rebuild)" \
+    printf "$f" "$CMD" "set up; after that, a menu to change things" \
         "$CMD status" "is it running? recent calls, how to connect" \
         "$CMD status --show-password" "the same, also showing the passwords" \
         "$CMD logs" "watch the server work (Ctrl-C stops watching)" \
@@ -1612,6 +2157,7 @@ usage() {
         "$CMD user list" "the PPP users ($CMD user shows the rest)" \
         "$CMD ppp lan|slirp" "callers on your local network, or hidden" \
         "$CMD apply" "use what you changed in settings.env" \
+        "$CMD rebuild" "build it again and start it" \
         "$CMD update" "update to the newest version now" \
         "$CMD autoupdate on|off" "update by itself every night, or not" \
         "$CMD restart" "restart it (also after editing its config files)" \
@@ -1622,6 +2168,57 @@ usage() {
     info "Your answers are saved in deploy/generated/ (readable only by you)."
 }
 
+cmd_autoupdate() {
+    need_setup; load_settings
+    can_autoupdate || die "This copy cannot update by itself: it needs git, and systemd or cron."
+    case ${1-} in on) AUTO_UPDATE=y ;; off) AUTO_UPDATE=n ;; *) die "Type: $CMD autoupdate on, or: $CMD autoupdate off" ;; esac
+    sed -i '/^AUTO_UPDATE=/d' "$SETTINGS"; printf 'AUTO_UPDATE=%s\n' "$AUTO_UPDATE" >> "$SETTINGS"
+    apply_autoupdate
+    [ "$AUTO_UPDATE" = y ] || good "Automatic updates are off."
+}
+
+cmd_logs() {
+    find_docker; need_setup
+    info "Showing the server's messages as they happen. Ctrl-C stops watching"
+    info "(the server keeps running)."
+    echo
+    trap - INT
+    compose logs -f --tail 50 || true
+}
+
+cmd_restart() {
+    find_docker; need_setup
+    load_settings
+    ! was_fax_only || die "This server was set up for faxes only, and this version is for modems only.
+       The fax server is now: $FAX_URL"
+    ! was_bbs || die "$BBS_GONE Run $CMD."
+    (umask 077; start_users)     # or Docker makes the folder, as root
+    compose up -d --force-recreate
+    echo; good "Restarted. $CMD status shows how it is doing."
+}
+
+cmd_stop() {
+    find_docker; need_setup
+    compose stop
+    echo; good "Stopped. No calls are answered until you run $CMD restart."
+}
+
+cmd_uninstall() {
+    find_docker; need_setup
+    info "This removes the server's containers and images (the built program)."
+    info "Your settings stay in $DEPLOY, so setting it up again"
+    info "later only needs $CMD."
+    local yn; ask_yes yn "Remove the modem server's containers and images?" n
+    if [ "$yn" = y ]; then
+        compose down --rmi local
+        rm -f "$GEN/built"
+        AUTO_UPDATE=n; apply_autoupdate
+        echo; good "Removed. To delete the saved settings too: rm -rf $GEN"
+    else
+        info "Nothing removed."
+    fi
+}
+
 main() {
     case ${1-setup} in
         setup|"") cmd_setup ;;
@@ -1630,54 +2227,21 @@ main() {
         user) shift; cmd_user "$@" ;;
         ppp) shift; cmd_ppp "$@" ;;
         apply) shift; cmd_apply "$@" ;;
+        rebuild) shift; cmd_rebuild "$@" ;;
         finish-update) shift; finish_update "$@" ;;
         back-to-previous)
             find_docker; load_settings; derive_ports; write_configs
             [ "${2-y}" != y ] || compose up -d --force-recreate --no-build ;;
-        autoupdate)
-            need_setup; load_settings
-            can_autoupdate || die "This copy cannot update by itself: it needs git, and systemd or cron."
-            case ${2-} in on) AUTO_UPDATE=y ;; off) AUTO_UPDATE=n ;; *) die "Type: $CMD autoupdate on, or: $CMD autoupdate off" ;; esac
-            sed -i '/^AUTO_UPDATE=/d' "$SETTINGS"; printf 'AUTO_UPDATE=%s\n' "$AUTO_UPDATE" >> "$SETTINGS"
-            apply_autoupdate
-            [ "$AUTO_UPDATE" = y ] || good "Automatic updates are off." ;;
-        logs)
-            find_docker; need_setup
-            info "Showing the server's messages as they happen. Ctrl-C stops watching"
-            info "(the server keeps running)."
-            echo
-            trap - INT
-            compose logs -f --tail 50 || true ;;
-        restart)
-            find_docker; need_setup
-            load_settings
-            ! was_fax_only || die "This server was set up for faxes only, and this version is for modems only.
-       The fax server is now: $FAX_URL"
-            ! was_bbs || die "$BBS_GONE Run $CMD."
-            (umask 077; start_users)     # or Docker makes the folder, as root
-            compose up -d --force-recreate
-            echo; good "Restarted. $CMD status shows how it is doing." ;;
-        stop)
-            find_docker; need_setup
-            compose stop
-            echo; good "Stopped. No calls are answered until you run $CMD restart." ;;
-        uninstall)
-            find_docker; need_setup
-            info "This removes the server's containers and images (the built program)."
-            info "Your settings stay in $DEPLOY, so setting it up again"
-            info "later only needs $CMD (choose a)."
-            local yn; ask_yes yn "Remove the modem server's containers and images?" n
-            if [ "$yn" = y ]; then
-                compose down --rmi local
-                AUTO_UPDATE=n; apply_autoupdate
-                echo; good "Removed. To delete the saved settings too: rm -rf $GEN"
-            else
-                info "Nothing removed."
-            fi ;;
+        autoupdate) shift; cmd_autoupdate "$@" ;;
+        logs) shift; cmd_logs "$@" ;;
+        restart) shift; cmd_restart "$@" ;;
+        stop) shift; cmd_stop "$@" ;;
+        uninstall) shift; cmd_uninstall "$@" ;;
         -h|--help|help) usage ;;
         *) die "Unknown command '$1'. These are the commands:
 $(usage)" ;;
     esac
 }
 
-main "$@"
+# On one line, as an update may replace this file while it runs.
+main "$@"; exit
