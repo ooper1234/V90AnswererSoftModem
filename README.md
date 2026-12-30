@@ -72,9 +72,9 @@ line.
 | V.22bis / V.22 | 2 400 / 1 200 | V.8, or the legacy probe | Live-tested with CX93010 USB |
 | V.23 | 1 200 / 75 (or reversed) | V.8, `--v23`, or last in the legacy probe | Connects; PPP untested |
 | Bell 212A | 1 200 / 1 200 | legacy probe (2225 Hz mark) | Simulation-tested |
-| Bell 202 | 1 200, one way at a time | caller's steady 1200 Hz mark, or its first words after the 2225 Hz tone, in the legacy probe; last resort after V.23; or `--b202` | Simulation-tested; see below |
-| Bell 103 | 300 / 300 | legacy probe (2225 Hz mark) | Tested with CX93010 USB, US Robotics 5686 |
-| V.21 | 300 / 300 | legacy probe (1650 Hz mark) | Tested with CX93010 USB |
+| Bell 202 | 1 200, one way at a time | caller's first words whenever the line is quiet, from pickup on, or its steady 1200 Hz mark; last resort after V.23; or `--b202` | Simulation-tested; see below |
+| Bell 103 | 300 / 300 | caller's 1270 Hz, from the answer tone on; legacy probe (2225 Hz mark) | Tested with CX93010 USB, US Robotics 5686 |
+| V.21 | 300 / 300 | caller's 980 Hz, from the answer tone on; legacy probe (1650 Hz mark) | Tested with CX93010 USB |
 | U.S. Robotics HST | 14 400 / 450 (or 300) | caller's back channel heard during the legacy probe | Simulation-tested; see below |
 
 **Error correction and compression:** V.42 LAPM with V.42bis or V.44 on
@@ -83,10 +83,12 @@ MNP error correction, with 256-octet frames that shrink on a noisy line.
 
 **Legacy probe.** A caller that does not answer V.8 still hears the answer
 tone. After it the server tries, in turn: V.32 (if the caller sent AA),
-V.22bis (5 s), V.32 again with its own opening signal (4 s), the Bell mark
-for 103 and 212A (3 s), a V.21 mark (3 s), then V.23. A caller's own signal
+V.22bis (4 s), V.32 again with its own opening signal (3 s), the Bell mark
+for 103 and 212A (3 s), a V.21 mark (2.5 s), then V.23. A caller's own signal
 (Bell 103's 1270 Hz, Bell 212A's scrambled marks, V.21's 980 Hz, V.22's
-1200 Hz or HST's back channel near 375 Hz) selects its mode straight away. A
+1200 Hz or HST's back channel near 375 Hz) selects its mode straight away.
+Bell 103, V.21, HST and Bell 202 are listened for from pickup on, V.8 bis and
+the answer tone included, and the line goes quiet for 0.2 s between probes. A
 plain 1200 Hz tone held for 4 s is a Bell 202 caller.
 
 **HST** comes from BinModem, which rebuilt it from a Courier V.Everything's
@@ -97,10 +99,10 @@ does. HST 16 800 and 4 800 are not implemented.
 **Bell 202** is half duplex: both ends use the same tones, so each sends only
 while the other is quiet, and the server waits for the caller to drop its
 carrier before it answers. A caller that keeps its carrier on hears nothing.
-A caller that waits in silence for the 2225 Hz tone and then for something to
-do (BinModem's `AT+MS=B202`) is heard when it sends in the 3 s of quiet after
-that tone, about 21 s into the call; if it sends nothing, the server speaks
-first about 35 s in, once V.21 and V.23 have gone unanswered. `--b202` answers
+A caller that waits in silence for something to do (BinModem's `AT+MS=B202`)
+is heard the next time the line goes quiet: about 2 s into the call if it has
+something to send at once, and within 5 s after that if it sends later. If it
+sends nothing, the server speaks first about 28 s in, once V.21 and V.23 have gone unanswered. `--b202` answers
 in Bell 202 only, at once. There is no error correction, and the
 optional 387 Hz reverse channel is not implemented.
 

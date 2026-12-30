@@ -68,6 +68,9 @@ bm_answerer *bm_create_v21(int answer,
 bm_answerer *bm_create_b202(int answer, int answer_tone,
                          bm_get_bit_fn get_bit, void *get_ud,
                          bm_put_bit_fn put_bit, void *put_ud);
+/* 1 once a whole turn has been heard that only a Bell 202 caller sends, 2
+   while the signal on the line began as one does, else 0. */
+int bm_b202_clean_turn(bm_answerer *a);
 /* U.S. Robotics HST (MNP inside), async characters both ways. The answerer
    holds the forward channel from the start. */
 bm_answerer *bm_create_hst(int answer,

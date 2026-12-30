@@ -94,13 +94,17 @@ typedef struct {
     int bm_ec_seen;                 /* last V.42 phase logged */
     long bm_nocarrier;              /* samples since the far end's carrier */
     sm_legacy_detect_t legacy_detector;
+    sm_legacy_detect_t early_detector; /* the same, from off hook on */
     int legacy_probe;              /* 1: V.22, 2: Bell mark, 3: V.21 mark,
                                       4: V.32 AC probe, 5: quiet, for a
                                       Bell 202 caller's turn, 6: V.23 mark,
                                       0: disabled */
     long legacy_elapsed;
     int legacy_v22_seen;
-    void *b202_ear;                 /* bm_answerer listening in probe 5 */
+    int legacy_v22_maybe;           /* 1200 Hz heard: V.22, or a Bell 202 turn */
+    long legacy_gap;                /* samples of silence owed between probes */
+    void *b202_ear;                 /* bm_answerer listening for Bell 202 from
+                                       off hook until something is recognised */
     unsigned char b202_bits[1024];  /* what it has heard so far */
     int b202_heard;
     int b202_idle;                  /* samples since the last of them */

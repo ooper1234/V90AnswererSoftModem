@@ -86,7 +86,7 @@ const LEGACY_V32_EARLY_SAMPLES: u32 = 3_200;
 const V32_TOP_RATE: u32 = 19_200;
 
 /// How long the no-V.8 fallback sends V.32's AC, in V.32 engine steps
-/// (ENGINE_FS): 4 s by default, V32_AC_PROBE_MS to change it, 0 to leave the
+/// (ENGINE_FS): 3 s by default, V32_AC_PROBE_MS to change it, 0 to leave the
 /// probe out. It goes out once C's V.22bis window has closed without a
 /// response; see bm_v32_ac_probe.
 ///
@@ -94,9 +94,10 @@ const V32_TOP_RATE: u32 = 19_200;
 /// as NIST's ACTS needs) never sends AA during ANSam, and the V.22bis, Bell
 /// 103, V.21, HST and V.23 probes never send AC: neither end would start.
 /// V.32bis Annex A answerers send AC after the answer tone for this reason.
-/// 4 s leaves room for a 1 s round trip and the caller's own detection.
+/// The caller's AA is here 0.35 s and a round trip after AC began, so 3 s
+/// leaves room for the longest line.
 fn v32_ac_probe_samples() -> u64 {
-    let ms = std::env::var("V32_AC_PROBE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4000);
+    let ms = std::env::var("V32_AC_PROBE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(3000);
     ms * ENGINE_FS as u64 / 1000
 }
 
@@ -4505,6 +4506,13 @@ pub extern "C" fn bm_create_b202(answer:c_int,answer_tone:c_int,
     end.start_v23(false);
     end.stage=Stage::B202(Box::new(datapump::bell202::Modem::new(answer_tone!=0,LINE_FS)));
     Box::into_raw(Box::new(end))
+}
+
+/// 1 once a Bell 202 receiver has heard a whole turn that nothing else sends,
+/// 2 while what is on the line began as one does, else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn bm_b202_clean_turn(a:*mut Answerer)->c_int {
+    match unsafe{a.as_ref()} { Some(Answerer{stage:Stage::B202(m),..}) => if m.clean_turn() {1} else if m.in_turn() {2} else {0}, _ => 0 }
 }
 
 /// U.S. Robotics HST (BinModem's, from a Courier's firmware): MNP inside,

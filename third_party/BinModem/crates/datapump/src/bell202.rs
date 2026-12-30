@@ -46,6 +46,8 @@ mod timing {
     /// 900 Hz for this long ends a transmission: the 73K302L detects it in
     /// 4 to 10 ms. What the receiver makes of the cut-off is not data.
     pub const SOFT_HEARD: f64 = 0.004;
+    /// A turn is over once the line has been quiet for this long.
+    pub const TURN_OVER: f64 = 0.060;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +79,21 @@ pub struct Modem {
     tone: f64,
     received: Vec<bool>,
     framing: AsyncBits,
+    turn: Turn,
+    clean_turn: bool,
+}
+
+/// What the turn now on the line has looked like, for telling a Bell 202
+/// caller from everything else a caller may send while a call is set up.
+#[derive(Debug, Default)]
+struct Turn { lead: usize, level: f64, spaced: bool, characters: usize, errors: u64 }
+
+impl Turn {
+    fn led(&self, fs: f64) -> bool {
+        // +1 is 1200 Hz and a tenth is 50 Hz.
+        self.lead as f64 >= timing::MARK_FIRST * fs
+            && (0.88..1.12).contains(&(self.level / self.lead as f64))
+    }
 }
 
 impl Modem {
@@ -90,6 +107,7 @@ impl Modem {
             since: 0, marked: 0, soft: 0, far: 0.0, stopped: usize::MAX / 2,
             queue: VecDeque::new(), ones: 0, ask: 0.0, tone: 0.0,
             received: Vec::new(), framing: AsyncBits::new(8),
+            turn: Turn::default(), clean_turn: false,
         };
         if answer_tone { m.enter(Phase::Silence, timing::ANSWER_SILENCE); }
         m
@@ -106,6 +124,36 @@ impl Modem {
     }
     pub fn pending_bits(&self) -> usize { self.queue.len() + self.tx.pending_bits() }
     pub fn take_bits(&mut self) -> Vec<bool> { std::mem::take(&mut self.received) }
+
+    /// Whether a whole turn has been heard that nothing but Bell 202 sends:
+    /// quiet, a lead of 1200 Hz (not the 1100 Hz of a fax's calling tone, nor
+    /// Bell 103's 1270 or V.25's 1300), characters with every stop bit in
+    /// its place, and quiet again.
+    pub fn clean_turn(&self) -> bool { self.clean_turn }
+
+    /// Whether the signal on the line now, or just gone from it and not yet
+    /// judged, began as such a turn does and has gone on as one.
+    pub fn in_turn(&self) -> bool { self.turn.led(self.fs) && self.rx.framing_errors() == self.turn.errors }
+
+    fn follow_turn(&mut self, carrier: bool, character: bool) {
+        if carrier {
+            if self.since == 1 { self.turn = Turn { errors: self.rx.framing_errors(), ..Turn::default() }; }
+            let level = self.rx.level();
+            // The first 5 ms are the filters filling.
+            if self.since as f64 > 0.005 * self.fs {
+                self.turn.spaced |= level <= 0.0;
+                if !self.turn.spaced {
+                    self.turn.lead += 1;
+                    self.turn.level += level;
+                }
+            }
+            self.turn.characters += usize::from(character);
+        } else if self.quiet == (timing::TURN_OVER * self.fs) as usize {
+            let t = std::mem::take(&mut self.turn);
+            self.clean_turn |= t.characters > 0 && self.rx.framing_errors() == t.errors
+                && t.led(self.fs);
+        }
+    }
 
     /// Whether the next bit is wanted from the DTE now. An idle DTE hands
     /// over ones for ever; those are only looked through for a start bit.
@@ -149,6 +197,7 @@ impl Modem {
             if self.marked == first { self.rx.reset_framing(); }
         }
         let byte = byte.filter(|_| self.marked >= first);
+        self.follow_turn(carrier, byte.is_some());
         let out = match self.phase {
             Phase::Silence => {
                 if self.left == 0 { self.enter(Phase::Tone, timing::ANSWER_TONE); }

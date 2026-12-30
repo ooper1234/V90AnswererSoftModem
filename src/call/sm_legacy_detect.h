@@ -27,6 +27,8 @@
 typedef struct {
     double coeff[SM_LD_BINS], q1[SM_LD_BINS], q2[SM_LD_BINS], energy;
     int count, bell_held, v22_held, v21_held, hst_held;
+    int v21_keyed; /* windows with both of channel 1's tones in them: V.8's CM
+                      or CI, or V.8 bis, rather than an idle V.21 caller */
 } sm_legacy_detect_t;
 
 static inline void sm_legacy_detect_init(sm_legacy_detect_t *d)
@@ -58,6 +60,7 @@ static inline int sm_legacy_detect_step(sm_legacy_detect_t *d, double x)
     int v22=audible && p[1]>.65*d->energy && p[1]>4*p[0] && p[1]>4*p[2];
     int v21=p[6]>320*0.000016*.65 && p[6]>4*p[7] && p[6]>4*p[3]
             && p[6]>8*p[0] && p[6]>8*p[1] && p[6]>8*p[2] && p[6]>8*p[4] && p[6]>8*p[5];
+    if (audible && p[6]+p[7]>.3*d->energy && p[7]>.15*p[6] && p[6]>.15*p[7]) d->v21_keyed++;
     d->bell_held=bell ? d->bell_held+1 : 0;
     d->v22_held=v22 ? d->v22_held+1 : 0;
     double low=0,top=0;int wide=0;

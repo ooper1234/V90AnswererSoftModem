@@ -135,6 +135,10 @@ static void ec_link_service(sm_call_t *c, int n, const char *label)
     }
 }
 
+/* Silence between two probes. A Bell 202 caller with something to say sends
+   it within some 40 ms of the line going quiet, and never otherwise. */
+#define PROBE_GAP_SAMPLES  (SM_SAMPLE_RATE / 5)
+
 /* 2225 Hz is the answer tone of both Bell modems: a 103 caller answers it with
    1270 Hz, a 212A caller with scrambled marks at 1200 bit/s in V.22's low
    channel, which the V.22bis pump listens for while the tone is sent. */
@@ -142,6 +146,7 @@ static void start_bell_probe(sm_call_t *c)
 {
     c->legacy_probe = 2;
     c->legacy_elapsed = 0;
+    c->legacy_gap = PROBE_GAP_SAMPLES;
     c->tone_phase = 0;
     v22bis_restart_bell212a(&c->modem);
 }
@@ -156,8 +161,21 @@ static void start_bell_probe(sm_call_t *c)
    has something to say and the line is quiet. So after the tone the line is
    left quiet and listened to for this long; and when no later probe is
    answered either, Bell 202 is what is left, and the server speaks first. */
-#define B202_QUIET_SAMPLES (3 * SM_SAMPLE_RATE)
-#define V23_PROBE_SAMPLES  (8 * SM_SAMPLE_RATE)
+#define B202_QUIET_SAMPLES (SM_SAMPLE_RATE * 3 / 2)
+/* A caller's answer that comes too late for its own probe is still heard in
+   the next (see early_caller), so none has to wait out the slowest line. A
+   V.22bis caller answers within 0.7 s and a round trip, V.23's within 0.4 s
+   and one. */
+#define V22_PROBE_SAMPLES  (4 * SM_SAMPLE_RATE)
+#define V21_PROBE_SAMPLES  (SM_SAMPLE_RATE * 5 / 2)
+#define V23_PROBE_SAMPLES  (5 * SM_SAMPLE_RATE)
+/* 40 ms windows of a steady tone before a call still in V.8 is given up for
+   an old modem. V.8's own signals never hold one: CI and CM begin with 33 ms
+   of 980 Hz, V.8 bis messages with 100 ms. Yet a V.90 caller was recorded
+   (2026-12-23) holding 980 Hz for 500 ms after its CM, so a caller that has
+   been sending on that channel is left to V.8. */
+#define EARLY_WINDOWS 10
+#define EARLY_V21_WINDOWS 15
 
 static int b202_get_bit(void *ud)
 {
@@ -210,6 +228,115 @@ static int b103_v42(void)
     const char *e = getenv("B103_V42");
     return !(e && strcmp(e, "0") == 0);
 }
+
+/* 1200 Hz begins a Bell 202 caller's turn and some V.22 callers' startup.
+   What comes next tells them apart: until then this says Bell 202. */
+static int b202_in_turn(sm_call_t *c)
+{
+    return c->b202_ear && bm_b202_clean_turn((bm_answerer *) c->b202_ear) == 2;
+}
+
+/* Whether the call is still nobody's: V.8 bis or V.8 waiting for a first
+   sign of the caller, or one of the probes after them. */
+static int caller_unknown(sm_call_t *c)
+{
+    const char *ph;
+
+    if (c->b202_unproven || !c->cfg.use_v90 || c->cfg.b202 || c->cfg.v23_mode || c->cfg.v32_max_rate)
+        return 0;
+    if (!c->bm)
+        return c->legacy_probe && c->phase == SM_CALL_HANDSHAKE && !c->legacy_v22_seen
+            && (c->modem.rx.pattern_repeats < 20 /* V.22 or 212A being counted */ || b202_in_turn(c));
+    ph = bm_phase((bm_answerer *) c->bm);
+    if (c->legacy_probe == 4)
+        return strcmp(ph, "AC") == 0;
+    if (c->legacy_probe == 6)
+        return c->phase == SM_CALL_HANDSHAKE;
+    return c->phase == SM_CALL_V8
+        && (strncmp(ph, "V.8 bis:", 8) == 0 || strcmp(ph, "quiet") == 0
+            || strcmp(ph, "ANSam") == 0 || strcmp(ph, "legacy handover") == 0
+            || !ph[0] /* handing over */);
+}
+
+/* Bell 103 and V.21 callers often answer any answer tone, ANSam included,
+   and a Bell 202 caller speaks whenever the line is quiet: so listen for all
+   of them from off hook on, whatever is being sent, rather than only in the
+   probe that is theirs. Returns 1 if the caller is known now. */
+static int early_caller(sm_call_t *c, const int16_t *in, int n)
+{
+    sm_legacy_detect_t *d = &c->early_detector;
+    bm_answerer *found = NULL;
+    const char *what = NULL;
+    int in_v8 = c->bm && !c->legacy_probe;
+
+    if (!caller_unknown(c))
+    {
+        /* Not an answer to anything: this is another modem's signal. */
+        if (c->b202_ear && c->legacy_probe != 5)
+        {
+            b202_stop_listening(c);
+            c->b202_heard = 0;
+        }
+        sm_legacy_detect_init(d);
+        return 0;
+    }
+    if (d->coeff[0] == 0.0)
+        sm_legacy_detect_init(d);
+    for (int k = 0; k < n; k++)
+        (void) sm_legacy_detect_step(d, in[k] / 32768.0);
+    if (c->legacy_probe != 5)       /* probe 5 listens, and decides, itself */
+    {
+        (void) b202_listen(c, in, n);
+        if (bm_b202_clean_turn((bm_answerer *) c->b202_ear) == 1)
+        {
+            found = c->b202_ear;
+            c->b202_ear = NULL;
+            what = "took its turn on a quiet line -> Bell 202 (1200, half duplex)";
+        }
+        else if (c->b202_idle >= SM_SAMPLE_RATE / 5 && !b202_in_turn(c))
+            c->b202_heard = 0;      /* noise, or another modem's signal */
+    }
+    /* Outside V.8 the probes' own detector has Bell 103, V.21 and HST, except
+       while an engine has the line. */
+    if (!found && c->bm && !(in_v8 && strncmp(bm_phase((bm_answerer *) c->bm), "V.8 bis:", 8) == 0))
+    {
+        if (d->bell_held >= EARLY_WINDOWS)
+        {
+            found = bm_create_bell103(1, v22_get_bit, c, v22_put_bit, c);
+            if (found && b103_v42())
+                bm_set_raw_line_bits(found, 1);
+            what = "steady 1270 Hz mark -> Bell 103 (300/300)";
+        }
+        else if (d->v21_held >= EARLY_V21_WINDOWS && !(in_v8 && d->v21_keyed >= 3))
+        {
+            found = bm_create_v21(1, call_get_bit, c, call_put_bit, c);
+            what = "steady 980 Hz mark -> V.21 (300/300)";
+        }
+        else if (d->hst_held >= EARLY_WINDOWS)
+        {
+            found = bm_create_hst(1, call_get_bit, c, call_put_bit, c);
+            what = "HST back channel -> HST (MNP)";
+        }
+        if (found)
+        {
+            b202_stop_listening(c);
+            c->b202_heard = 0;
+        }
+    }
+    if (!found)
+        return 0;
+    if (c->bm)
+        bm_destroy((bm_answerer *) c->bm);
+    c->bm = found;
+    c->mode = SM_CALL_MODE_V22;
+    c->phase = SM_CALL_HANDSHAKE;
+    c->legacy_probe = 0;
+    c->legacy_gap = 0;
+    sm_deframer_init(&c->deframer);
+    sm_log_message(&c->log, SM_LOG_FLOW, "caller heard %s: %s", in_v8 ? "before V.8 was over" : "between probes", what);
+    return 1;
+}
+
 #endif
 
 /* LAPM has already acknowledged these bytes. A physical retrain must not
@@ -765,7 +892,7 @@ static void bm_poll(sm_call_t *c, int n)
                 sm_log_message(&c->log, SM_LOG_FLOW,
                                "no AA to V.32 AC; probing Bell 103 with 2225 Hz mark");
             } else {
-                c->legacy_probe=1;c->legacy_elapsed=0;c->legacy_v22_seen=0;
+                c->legacy_probe=1;c->legacy_elapsed=0;c->legacy_v22_seen=0;c->legacy_v22_maybe=0;
                 sm_legacy_detect_init(&c->legacy_detector);
                 sm_log_message(&c->log, SM_LOG_FLOW,
                                "legacy auto selection: V.22bis / V.32bis / Bell 103 / V.21 / HST, then V.23");
@@ -942,6 +1069,18 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
     /*endif*/
 
 #ifdef SM_HAVE_BM
+    if (!early_caller(c, in, n) && c->legacy_gap > 0) {
+        c->legacy_gap -= n;
+        memset(c->txbuf,0,(size_t)n*sizeof(c->txbuf[0]));
+        c->samples_in+=n;c->samples_out+=n;
+        return;
+    }
+    if (c->legacy_probe == 6 && b202_in_turn(c)) {
+        /* V.23's receiver would take this for its own carrier. */
+        memset(c->txbuf,0,(size_t)n*sizeof(c->txbuf[0]));
+        c->samples_in+=n;c->samples_out+=n;
+        return;
+    }
     if (c->bm && c->legacy_probe == 6) {
         if (c->phase == SM_CALL_DATA)
             c->legacy_probe = 0;
@@ -963,8 +1102,12 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
             if (d==4 && !detected) detected=4;
             /* On the quiet line a Bell 202 caller's turn begins with 1200 Hz
                too; a V.22 caller holds it (a second). */
-            if (d==2 && c->legacy_probe!=5) c->legacy_v22_seen=1;
-            if (c->legacy_probe==5 && c->legacy_detector.v22_held>=25) c->legacy_v22_seen=1;
+            if (d==2 && c->legacy_probe!=5) c->legacy_v22_maybe=1;
+            if (c->legacy_detector.v22_held>=25) c->legacy_v22_seen=1;
+        }
+        if (c->legacy_v22_maybe && !b202_in_turn(c)) {
+            c->legacy_v22_maybe=0;
+            c->legacy_v22_seen=1;
         }
         c->legacy_elapsed+=n;
         if (c->legacy_v22_seen && c->legacy_probe>=2) {
@@ -999,7 +1142,9 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
             c->legacy_probe=0;
             sm_deframer_init(&c->deframer);
             sm_log_message(&c->log, SM_LOG_FLOW, "legacy caller: qualified 980 Hz mark -> V.21 (300/300)");
-        } else if (!c->legacy_v22_seen && c->legacy_probe==1 && c->legacy_elapsed>=5*SM_SAMPLE_RATE) {
+        } else if (!c->legacy_v22_seen && c->legacy_probe==1 && c->legacy_elapsed>=V22_PROBE_SAMPLES
+                   && (c->legacy_elapsed>=2*V22_PROBE_SAMPLES
+                       || c->modem.tx.training==V22BIS_TX_TRAINING_U11 /* not answered */)) {
             /* A V.32bis caller that never answered ANSam waits for AC before
                it sends AA, and no probe below sends AC. V.32 goes out here,
                after V.22bis rather than before it: a caller that answers it
@@ -1007,7 +1152,7 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
                to Bell 103. */
             c->bm=bm_create_v32(1,V32_PROBE_RATE,call_get_bit,c,call_put_bit,c);
             if (c->bm && bm_v32_ac_probe(c->bm)) {
-                c->legacy_probe=4;c->legacy_elapsed=0;
+                c->legacy_probe=4;c->legacy_elapsed=0;c->legacy_gap=PROBE_GAP_SAMPLES;
                 sm_log_message(&c->log, SM_LOG_FLOW,
                                "no V.22bis response; probing V.32bis with AC");
                 return;
@@ -1018,6 +1163,7 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
         } else if (!c->legacy_v22_seen && c->legacy_probe==2 && c->legacy_elapsed>=3*SM_SAMPLE_RATE
                    && c->modem.rx.pattern_repeats < 20 /* 212A marks being counted */) {
             c->legacy_probe=5;c->legacy_elapsed=0;
+            b202_stop_listening(c);
             sm_log_message(&c->log, SM_LOG_FLOW, "no V.22bis/Bell 103/212A response; quiet, listening for a Bell 202 caller");
         } else if (!c->legacy_v22_seen && c->legacy_probe==5 && c->legacy_elapsed>=B202_QUIET_SAMPLES
                    && !c->b202_heard && !c->legacy_detector.v22_held /* a turn beginning */
@@ -1027,9 +1173,9 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
             b202_stop_listening(c);
             c->legacy_probe=3;c->legacy_elapsed=0;c->tone_phase=0;
             sm_log_message(&c->log, SM_LOG_FLOW, "nothing heard; probing V.21 with 1650 Hz mark");
-        } else if (!c->legacy_v22_seen && c->legacy_probe==3 && c->legacy_elapsed>=3*SM_SAMPLE_RATE) {
+        } else if (!c->legacy_v22_seen && c->legacy_probe==3 && c->legacy_elapsed>=V21_PROBE_SAMPLES) {
             c->bm=bm_create_v23(1,0,call_get_bit,c,call_put_bit,c);
-            c->legacy_probe=6;c->legacy_elapsed=0;
+            c->legacy_probe=6;c->legacy_elapsed=0;c->legacy_gap=PROBE_GAP_SAMPLES;
             sm_deframer_init(&c->deframer);
             sm_log_message(&c->log, SM_LOG_FLOW, "no V.22bis/Bell 103/V.21 response; probing V.23 with 1300 Hz mark");
         }

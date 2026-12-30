@@ -269,6 +269,7 @@ static void bell202_silent_caller(int after)
     printf("Bell 202 silent caller, speaks after %.1f s: data %.1f s after 2225 Hz ended, server read %d characters\n",after*.02,data*.02,n);
     assert(data && c.bm && strstr(bm_phase(c.bm),"Bell 202") && !c.b202_unproven && !c.b202_ear);
     assert(n==12 && !memcmp(up,"hello there\r",12));
+    if(t.n<9 || strcmp(t.got+t.n-9,"Welcome\r\n")) { for(int k=0;k<t.n;k++) printf("%02x ",(unsigned char)t.got[k]);puts(""); }
     assert(t.n>=9 && !strcmp(t.got+t.n-9,"Welcome\r\n"));
     bm_destroy(peer);bm_destroy(c.bm);
 }
@@ -294,9 +295,62 @@ static void full_fallback_without_caller(void)
     assert(c.bm && strstr(bm_phase(c.bm),"V.23"));
     assert(c.phase!=SM_CALL_DATA && bm_status(c.bm)!=BM_CONNECTED);
     /* Then Bell 202 for a caller that cannot be told from nobody at all. */
-    feed_silence(&c,V23_PROBE_SAMPLES/160+2);
+    feed_silence(&c,(V23_PROBE_SAMPLES+PROBE_GAP_SAMPLES)/160+2);
     assert(c.bm && strstr(bm_phase(c.bm),"Bell 202") && c.b202_unproven);
     bm_destroy(c.bm);
+}
+/* A caller heard from off hook, before V.8 has run its course. `mode` is as
+   for duplex(), 3 for Bell 202 with something to say after `say` chunks. */
+static void early_call(int mode,int say,double latest)
+{
+    static term_t t;memset(&t,0,sizeof(t));memset(&tu,0,sizeof(tu));
+    sm_call_t c;sm_call_config_t cfg={0};cfg.rate=2400;cfg.use_binmodem=1;cfg.use_v90=1;cfg.echo_data=1;
+    sm_call_init(&c,&cfg,1);
+    bm_answerer *peer=mode==3 ? bm_create_b202(0,0,term_get,&t,term_put,&t) : NULL;
+    double hz=mode==1?1270:980,ph=0;int16_t in[160]={0};int i;
+    for(i=0;i<1600 && c.phase!=SM_CALL_DATA;i++) {
+        process_audio(&c,in,160);
+        if(peer) {
+            if(i==say) t.say="hello there\r";
+            for(int k=0;k<160;k++) in[k]=(int16_t)bm_step(peer,c.txbuf[k]);
+        } else for(int k=0;k<160;k++) { ph+=2*SM_PI*hz/8000;in[k]=i<say?0:(int16_t)(4000*sin(ph)); }
+    }
+    printf("early %s from %.1f s: data at %.1f s\n",mode==1?"Bell 103":mode==2?"V.21":"Bell 202",say*.02,i*.02);
+    assert(c.phase==SM_CALL_DATA && c.bm && !c.b202_ear && i*.02<latest);
+    assert(strstr(bm_phase(c.bm),mode==1?"Bell 103":mode==2?"V.21":"Bell 202"));
+    if(peer) {
+        /* The caller may only have begun. */
+        for(i=0;i<100;i++) { process_audio(&c,in,160);for(int k=0;k<160;k++) in[k]=(int16_t)bm_step(peer,c.txbuf[k]); }
+        uint8_t up[64]={0};
+        int n=sm_deframer_take(&c.deframer,up,63);
+        if(n!=12) { printf("read %d:",n);for(int k=0;k<n;k++) printf(" %02x",up[k]);puts(""); }
+        assert(n==12 && !memcmp(up,"hello there\r",12));
+        bm_destroy(peer);
+    }
+    bm_destroy(c.bm);
+}
+/* Nothing here is an old modem: V.8 must be let run. */
+static void early_rejects(void)
+{
+    /* a fax's and V.25's calling tones, AA, 1200 held, and a CI-like 980/1180 */
+    double f[]={0,1100,1300,1800,1200,2100,2225};
+    for(unsigned j=0;j<=sizeof(f)/sizeof(*f);j++) {
+        sm_call_t c;sm_call_config_t cfg={0};cfg.rate=2400;cfg.use_binmodem=1;cfg.use_v90=1;cfg.echo_data=1;
+        sm_call_init(&c,&cfg,1);int16_t in[160];double ph=0;unsigned rng=3,n=0;double hz=980;
+        for(int i=0;i<400;i++) {
+            for(int k=0;k<160;k++,n++) {
+                if(j==sizeof(f)/sizeof(*f)) { if(n%27==0) { rng=rng*1664525u+1013904223u;hz=n%8000<267||(rng>>31)?980:1180; } }
+                else hz=f[j];
+                rng=rng*1664525u+1013904223u;ph+=2*SM_PI*hz/8000;
+                int on=hz>0 && n%8000<4000;   /* half a second on and off */
+                in[k]=(int16_t)((on?4000*sin(ph):0)+60*((rng>>16)/32768.0-1));
+            }
+            process_audio(&c,in,160);
+            if(!c.legacy_probe && c.phase!=SM_CALL_V8) { printf("early: %.0f Hz (%u) taken\n",hz,j);assert(0); }
+        }
+        if(c.b202_ear) b202_stop_listening(&c);
+        if(c.bm) bm_destroy(c.bm);
+    }
 }
 int main(void)
 {
@@ -315,6 +369,9 @@ int main(void)
     bell212a(0,0,0,0);bell212a(800,.05,60,0);bell212a(3000,.05,60,0);
     bell202(0);bell202(1);
     bell202_silent_caller(5);bell202_silent_caller(145);bell202_silent_caller(200);bell202_silent_caller(900);
+    early_rejects();
+    early_call(1,220,6);early_call(2,220,6);early_call(1,0,5);
+    for(int say=20;say<1300;say+=80) early_call(3,say,32);
     preserve_v22();real_v22_startup(1200);real_v22_startup(2400);
     full_fallback_without_caller();duplex(1);duplex(2);duplex(0);hst_call();
     puts("legacy startup: tone rejection, V.22 retention, Bell 103, 212A and 202, V.21, HST and V.23 handoffs passed");
