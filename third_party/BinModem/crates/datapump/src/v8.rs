@@ -372,6 +372,16 @@ impl Modem {
         self
     }
 
+    /// Whether x2 can still be offered after V.8, in INFO0a: V.90's server
+    /// has x2 on and the caller offered no PCM. The caller needs no access
+    /// octet for this. The JM's half of the offer ([`Self::x2_offered`])
+    /// stays with callers that sent one, but bits 23 and 24 of INFO0a are
+    /// V.34's own, and an x2 client that knows the server by them alone
+    /// (BinModem's does) sends its marker after L1 either way.
+    pub fn x2_by_info0(&self) -> bool {
+        self.x2 && self.sent_jm.is_some_and(|jm| jm.pcm.is_none())
+    }
+
     /// Whether the JM this end sent offered x2: the access octet came back
     /// with the digital bit set, which happens only for a caller whose CM
     /// carried one and no PCM (a Courier's `... 0d`). A caller without that
@@ -1363,9 +1373,10 @@ mod tests {
 
     /// An x2 server (digital PCM, LAPM, x2) against a caller offering V.34
     /// and V.32bis without PCM; `access` gives the caller's CM the PSTN
-    /// access octet a Courier sends. Returns both statuses, whether the server
-    /// offered x2, and whether its carrier ever turned.
-    fn x2_server_against(access: bool) -> (Status, Status, bool, bool) {
+    /// access octet a Courier sends. Returns both statuses, whether the server's
+    /// JM offered x2, whether its carrier ever turned, and whether INFO0a may
+    /// offer x2.
+    fn x2_server_against(access: bool) -> (Status, Status, bool, bool, bool) {
         let modes = Modulations::of(&[Modulation::V34Duplex, Modulation::V32bis]);
         let mut c = Modem::new(Role::Calling, CallFunction::Data, modes, FS).offering_lapm();
         if access {
@@ -1383,23 +1394,24 @@ mod tests {
             ci = at;
             ai = ct;
         }
-        (c.status(), a.status(), a.x2_offered(), turned)
+        (c.status(), a.status(), a.x2_offered(), turned, a.x2_by_info0())
     }
 
     #[test]
     fn a_caller_without_the_access_octet_gets_a_plain_jm_from_an_x2_server() {
         // A Conexant set to V.34 or V.32bis: `c1 05 13 94 2a`. The x2 turn
         // between JMs kept it sending CM until it hung up (2026-11-29).
-        let (calling, answering, x2, turned) = x2_server_against(false);
+        let (calling, answering, x2, turned, info0) = x2_server_against(false);
         assert!(!x2 && !turned, "x2 offered {x2}, carrier turned {turned}");
+        assert!(info0, "INFO0a may still offer it");
         assert_eq!(calling, Status::Agreed(Modulation::V34Duplex));
         assert_eq!(answering, Status::Agreed(Modulation::V34Duplex));
     }
 
     #[test]
     fn a_caller_with_the_access_octet_and_no_pcm_is_still_offered_x2() {
-        let (_, answering, x2, turned) = x2_server_against(true);
-        assert!(x2 && turned, "x2 offered {x2}, carrier turned {turned}");
+        let (_, answering, x2, turned, info0) = x2_server_against(true);
+        assert!(x2 && turned && info0, "x2 offered {x2}, carrier turned {turned}");
         assert_eq!(answering, Status::Agreed(Modulation::V34Duplex));
     }
 

@@ -3321,7 +3321,8 @@ fn v8_modem(v8role: v8line::Role, answer: bool, want_v34: bool, want_v90: bool) 
         }
         // U.S. Robotics x2 (BinModem 5.5.0): a caller that offers V.34 and no
         // PCM is told this end is an x2 server, by the JM's digital access
-        // bit and its carrier turning between JMs.
+        // bit and its carrier turning between JMs if its CM had the access
+        // octet, and by INFO0a whether it had or not.
         if want_v90 && answer && x2_enabled() {
             v8m = v8m.offering_x2();
         }
@@ -3925,7 +3926,7 @@ fn start_error_control(&mut self) {
                         if self.want_v90 && m.k56_agreed() {
                             let echoed_block = m.k56_echoed_block();
                             self.start_k56(echoed_block);
-                        } else if self.want_v90 && x2_enabled() && m.x2_offered() {
+                        } else if self.want_v90 && x2_enabled() && m.x2_by_info0() {
                             self.start_x2();
                         } else {
                             self.fall_to_v34();
