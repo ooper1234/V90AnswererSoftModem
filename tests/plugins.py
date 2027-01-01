@@ -265,6 +265,12 @@ class Test(unittest.TestCase):
             if how == "caller hangs up":
                 s.close()
                 self.until(vm, b"NO CARRIER")
+                vm.sendall(LCP)                         # not knowing that it is over
+                time.sleep(1.2)
+                vm.sendall(b"+++")
+                self.until(vm, b"\r\nOK\r\n")
+                vm.sendall(b"ATH\r")
+                self.until(vm, b"\r\nOK\r\n")
             else:
                 vm.sendall(b"a+++b")                    # not the escape
                 self.until(s, b"a+++b")

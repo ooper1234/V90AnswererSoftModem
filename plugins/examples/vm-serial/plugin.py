@@ -168,7 +168,7 @@ class Modem:
         return None
 
     def from_vm(self, data, now):
-        """While online: the bytes for the caller. +++ alone, with a second of
+        """What the VM sends, for the caller if there is one. +++ alone, with a second of
         silence before it, and then after it, is for us (see escape)."""
         if data.strip(b"+") == b"" and len(data) + self.pluses <= 3 and (self.pluses or now - self.last >= GUARD):
             self.pluses += len(data)
@@ -178,8 +178,10 @@ class Modem:
         return data
 
     def escape(self, now):
-        if self.online and self.pluses == 3 and now - self.last >= GUARD:
-            self.pluses, self.online = 0, False
+        """OK to +++. Also when the caller was gone already: without a Carrier
+        Detect wire the VM could not know, and waits for it before its ATH."""
+        if self.pluses == 3 and now - self.last >= GUARD:
+            self.pluses, self.online, self.line = 0, False, b""
             self.say("OK")
 
 
@@ -338,6 +340,7 @@ def serve(plugin, vm, calls, door):
             elif modem.online:
                 to_call += modem.from_vm(data, now)
             else:
+                modem.from_vm(data, now)
                 modem.typed(data)
                 action, modem.action = modem.action, None
                 if action == "answer" and call and not answered:

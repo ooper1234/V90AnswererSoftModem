@@ -54,5 +54,6 @@ Callers log in with that Windows user.
   `ATH`. Software that looks only at the wires notices the end of a call late
   or not at all.
 - It answers calls only; the VM cannot dial out.
-- Tested against a stand-in that talks as Windows does, not yet with a real
-  Server 2003.
+- Tested with calls from a software modem into DOSBox 0.74 (its own modem, and the plugin's),
+  and with a Linux dial-up server in QEMU, over its serial port: PPP login,
+  files, and either side hanging up. Not yet with a real Windows Server 2003.
