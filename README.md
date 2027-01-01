@@ -19,7 +19,7 @@ kbit/s.*
 
 ## Try it now
 
-Dial the public test number from any modem: **+1-616-988-2103**.
+Dial the public test number from any modem: **+1-616-988-2103**.(down)
 
 use "dialup" for both username and password for PPP internet connection.
 
