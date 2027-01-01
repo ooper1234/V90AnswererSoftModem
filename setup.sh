@@ -10,7 +10,6 @@ ROOT=$PWD
 DEPLOY=$ROOT/deploy
 GEN=$DEPLOY/generated
 SETTINGS=$GEN/settings.env
-UUID=00000000-0000-0000-0000-000000000090
 # How the person runs this: the Windows installer runs it for them and says
 # what to type instead.
 CMD=${V90_SETUP_CMD:-./setup.sh}
@@ -905,6 +904,168 @@ Only with callers on your local network:
     fi
 }
 
+# --- plugins ------------------------------------------------------------------
+
+# Zip files in plugins/, read by scripts/v90_plugins.py for every call, so that
+# nothing here needs a restart. The settings of each, and which are off, are in
+# deploy/generated/plugins.
+PLUGINS=$ROOT/plugins
+PLUGIN_STATE=$GEN/plugins
+
+start_plugins() {
+    mkdir -p "$PLUGINS" "$PLUGIN_STATE" "$DEPLOY/plugin-data"
+    [ -f "$PLUGIN_STATE/off" ] || : > "$PLUGIN_STATE/off"
+}
+
+# The program that reads them, in the server's own image: this machine needs no
+# Python. plugin_tool TTY|- COMMAND...
+plugin_tool() {
+    local tty=(); if [ "$1" = TTY ] && [ -t 0 ] && [ -t 1 ]; then tty=(-it); fi; shift
+    "${DOCKER[@]}" run --rm "${tty[@]}" --network host -v "$PLUGINS:/opt/v90/plugins:ro" -v "$PLUGIN_STATE:/etc/v90-plugins:ro" \
+        -v "$DEPLOY/plugin-data:/var/lib/v90-plugins" --entrypoint python3 v90modem-answerer /opt/v90/v90_plugins.py "$@"
+}
+
+# What there is, into PLUGIN_LIST: records of fields with \037 between them
+#   plugin NAME on|off TITLE VERSION DOES DESCRIPTION FILE
+#   setting NAME KEY TYPE LABEL VALUE CHOICES    page NAME ID TITLE    bad FILE PROBLEM
+PLUGIN_LIST=
+read_plugins() {
+    "${DOCKER[@]}" run --rm --network none --entrypoint test v90modem-answerer -f /opt/v90/v90_plugins.py 2>/dev/null \
+        || die "The server has to be built first, with the version that has plugins: $CMD rebuild"
+    PLUGIN_LIST=$(plugin_tool - describe) || die "The plugins could not be read (see above)."
+}
+# plugin_records KIND [NAME]
+plugin_records() { awk -F $'\037' -v k="$1" -v n="${2-}" '$1 == k && (n == "" || $2 == n)' <<< "$PLUGIN_LIST"; }
+has_plugin() { [ -n "$(plugin_records plugin "$1")" ]; }
+plugins_now() {
+    local zips=("$PLUGINS"/*.[zZ][iI][pP] "$PLUGINS"/*/) n=0 z off
+    for z in "${zips[@]}"; do if [ -e "$z" ] && [ "$z" != "$PLUGINS/examples/" ]; then n=$((n + 1)); fi; done
+    off=$(grep -c . "$PLUGIN_STATE/off" 2>/dev/null || true)
+    case $n in 0) echo "none" ;; *) echo "$n${off:+$([ "$off" = 0 ] || echo ", $off off")}" ;; esac
+}
+
+show_plugins() {
+    local name on title version does text file problem any=n
+    while IFS=$'\037' read -r _ name on title version does text file; do
+        [ -n "$name" ] || continue
+        any=y; row "$name" "$on  $title${version:+ $version} ($does)"
+    done <<< "$(plugin_records plugin)"
+    while IFS=$'\037' read -r _ file problem; do
+        [ -n "$file" ] || continue
+        any=y; warn "$file is not used: $problem"
+    done <<< "$(plugin_records bad)"
+    [ "$any" = y ] || info "No plugins yet. Put a plugin's zip file in $PLUGINS"
+}
+
+# A whole new file at once, as a call may be reading the old one.
+plugin_switch() { # NAME on|off
+    local new=$PLUGIN_STATE/off.new.$$
+    { grep -vxF -- "$1" "$PLUGIN_STATE/off" || true; if [ "$2" = off ]; then echo "$1"; fi; } > "$new"
+    mv -f "$new" "$PLUGIN_STATE/off"
+}
+plugin_setting() { # NAME KEY VALUE
+    local file=$PLUGIN_STATE/$1.conf new=$PLUGIN_STATE/$1.conf.new.$$
+    (umask 077; { if [ -f "$file" ]; then grep -v "^$2=" "$file" || true; fi; printf '%s=%s\n' "$2" "$3"; } > "$new")
+    mv -f "$new" "$file"
+}
+
+# set_plugin NAME KEY [VALUE]: asks for it when it is not given.
+set_plugin() {
+    local name=$1 key=$2 kind label value choices new
+    IFS=$'\037' read -r _ _ _ kind label value choices <<< "$(awk -F $'\037' -v n="$name" -v k="$key" '$1 == "setting" && $2 == n && $3 == k' <<< "$PLUGIN_LIST")"
+    [ -n "$kind" ] || die "$name has no setting $key."
+    if [ $# -gt 2 ]; then new=$3
+    elif [ "$kind" = secret ]; then
+        read -r -s -p "  $label (typing is hidden; Enter keeps it, - empties it): " new || no_input; echo
+        [ -n "$new" ] || { info "Nothing changed."; return 0; }
+        [ "$new" != - ] || new=
+    elif [ "$kind" = yesno ]; then ask_yes new "$label?" "$value"
+    else
+        [ "$kind" != choice ] || info "One of: $choices"
+        ask new "$label" "$value"
+    fi
+    case $kind in
+        number) [[ $new =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || die "$key is a number." ;;
+        yesno) case ${new,,} in y|yes|on|1) new=y ;; n|no|off|0) new=n ;; *) die "$key is y or n." ;; esac ;;
+        choice) [[ " $choices " = *" $new "* && -n $new && $new != *" "* ]] || die "$key is one of: $choices" ;;
+    esac
+    [[ $new != *[[:cntrl:]]* ]] || die "That has characters in it that cannot be kept."
+    plugin_setting "$name" "$key" "$new"
+    good "Saved. It counts from the next call."
+}
+
+add_plugin() { # FILE|FOLDER
+    local from=${1%/} new name title version found old yn
+    from=${from/#\~/$HOME}
+    [ -e "$from" ] || die "There is no $from."
+    if [ -d "$from" ]; then new=$PLUGINS/.new.$$
+    else [[ ${from,,} = *.zip ]] || die "A plugin is a .zip file, or a folder with plugin.json in it."; new=$PLUGINS/.new.$$.zip; fi
+    cp -r -- "$from" "$new" || die "It could not be copied to $PLUGINS."
+    chmod -R u+rwX,go+rX "$new"
+    if [ -d "$new" ]; then rm -rf -- "$new/__pycache__"; fi
+    if ! found=$(plugin_tool - check "/opt/v90/plugins/${new##*/}" 2>&1); then
+        rm -rf -- "$new"
+        die "That is not a plugin that works here: $(tail -1 <<< "$found")"
+    fi
+    IFS=$'\037' read -r name title version <<< "$found"
+    old=$(plugin_records plugin "$name" | awk -F $'\037' '{ print $8 }')
+    echo
+    info "$title${version:+ $version}"
+    warn "A plugin can do whatever this server can: read its settings, hear the calls,"
+    warn "use your network. Add only what you trust."
+    ask_yes yn "$(if [ -n "$old" ]; then echo "Put it in the place of the $name there is?"; else echo "Add it?"; fi)" y
+    if [ "$yn" != y ]; then rm -rf -- "$new"; info "Nothing changed."; return 0; fi
+    if [ -n "$old" ]; then rm -rf -- "${PLUGINS:?}/$old"; fi
+    if [ -d "$new" ]; then rm -rf -- "${PLUGINS:?}/$name"; mv -- "$new" "$PLUGINS/$name"; else mv -f -- "$new" "$PLUGINS/$name.zip"; fi
+    good "Added $name. It counts from the next call."
+}
+
+remove_plugin() { # NAME
+    local file yn; file=$(plugin_records plugin "$1" | awk -F $'\037' '{ print $8 }')
+    [ -n "$file" ] && [ -e "$PLUGINS/$file" ] || die "There is no plugin $1."
+    ask_yes yn "Remove $1 ($PLUGINS/$file)?" n
+    [ "$yn" = y ] || { info "Nothing changed."; return 0; }
+    rm -rf -- "${PLUGINS:?}/$file"
+    plugin_switch "$1" on
+    rm -f -- "$PLUGIN_STATE/$1.conf"
+    good "Removed $1."
+    if [ -d "$DEPLOY/plugin-data/$1" ]; then info "The files it has written stay in $DEPLOY/plugin-data/$1"; fi
+}
+
+cmd_plugin() {
+    local what=${1-list} name=${2-}
+    find_docker; need_setup; (umask 077; start_plugins)
+    case $what in
+        list) [ $# -le 1 ] || die "Type: $CMD plugin" ;;
+        add|remove|on|off) [ $# = 2 ] || die "Type: $CMD plugin $what $([ "$what" = add ] && echo FILE || echo NAME)" ;;
+        set) [ $# = 1 ] || [ $# = 2 ] || [ $# = 3 ] || [ $# = 4 ] || die "Type: $CMD plugin set NAME KEY VALUE" ;;
+        *) die "Type one of:
+  $CMD plugin                      the plugins there are
+  $CMD plugin add FILE             add a plugin: a .zip file, or a folder
+  $CMD plugin on NAME, off NAME    use it, or not
+  $CMD plugin set NAME             its settings; set NAME KEY VALUE changes one
+  $CMD plugin remove NAME          remove it" ;;
+    esac
+    read_plugins
+    case $what in
+        list) show_plugins ;;
+        add) add_plugin "$name" ;;
+        *)  [ -n "$name" ] || die "Type: $CMD plugin $what NAME"
+            has_plugin "$name" || die "There is no plugin $name. $CMD plugin shows them."
+            case $what in
+                on|off) plugin_switch "$name" "$what"; good "$name is $what from the next call." ;;
+                remove) remove_plugin "$name" ;;
+                set)
+                    if [ $# = 2 ]; then
+                        local key kind value
+                        while IFS=$'\037' read -r _ _ key kind _ value _; do
+                            [ -z "$key" ] || row "$key" "$(if [ "$kind" = secret ] && [ -n "$value" ]; then echo "(hidden)"; else echo "$value"; fi)"
+                        done <<< "$(plugin_records setting "$name")"
+                    else set_plugin "$name" "${@:3}"; fi ;;
+            esac ;;
+    esac
+}
+
 # --- writing the configs ----------------------------------------------------
 
 # A SIP login for pjsip.conf: ata_login USER PASSWORD
@@ -953,6 +1114,7 @@ write_configs() {
     mkdir -p "$GEN" "$DEPLOY/logs"
     if [ "$RECORD" = y ]; then mkdir -p "$DEPLOY/recordings"; fi
     start_users
+    start_plugins
     chmod 700 "$GEN"
 
     # Saved answers, for the next run.
@@ -1114,8 +1276,12 @@ EOF
         else
             echo 'exten => s,1,Answer()'
         fi
+        # The caller's number goes along in the call's id, for the plugins.
+        cat <<'EOF'
+ same => n,Set(NUM=${IF($["${CALLERID(num)}" =~ "^[+]?[0-9]+$"]?${FILTER(0-9,${CALLERID(num)})}:)}ffffffffffffffff)
+EOF
         cat <<EOF
- same => n,AudioSocket($UUID,127.0.0.1:$PACER_PORT)
+ same => n,AudioSocket(9000\${NUM:0:4}-\${NUM:4:4}-\${NUM:8:4}-\${NUM:12:4}-000000000090,127.0.0.1:$PACER_PORT)
  same => n,Hangup()
 EOF
         if [ "$USE_ATA" = y ]; then
@@ -1841,6 +2007,7 @@ cmd_menu() {
         item U "User Config" "$(users_now)"
         item N "Network Config" "$LAN_IP, SIP port $SIP_PORT"
         item R "Recording" "$(onoff "$RECORD")"
+        item P "Plugins" "$(plugins_now)"
         echo
         item T "Status" "what is running, recent calls"
         item L "Live Log" "watch calls as they happen"
@@ -1860,6 +2027,7 @@ cmd_menu() {
             u) menu_users ;;
             n) menu_network ;;
             r) menu_recording ;;
+            p) menu_plugins ;;
             t) screen "Status"; run_part show_status; pause ;;
             l) screen "Live Log"; run_part cmd_logs ;;
             h) screen "How to Connect"; if changed; then echo; warn "This goes by the changes you have not applied yet."; fi
@@ -2099,6 +2267,87 @@ menu_recording() {
     ask_recording
 }
 
+# The list is read in a part of its own, as reading it can fail.
+load_plugin_list() {
+    run_part save_plugin_list
+    PLUGIN_LIST=$(cat "$GEN/plugin-list" 2>/dev/null || true); rm -f "$GEN/plugin-list"
+}
+save_plugin_list() { (umask 077; start_plugins); read_plugins; (umask 077; printf '%s\n' "$PLUGIN_LIST" > "$GEN/plugin-list"); }
+
+menu_plugins() {
+    local k names name on title version does text file problem n e
+    while true; do
+        screen "Plugins"
+        load_plugin_list
+        if [ "$PART" != 0 ]; then pause; return 0; fi
+        names=()
+        while IFS=$'\037' read -r _ name on title version does text file; do
+            [ -n "$name" ] || continue
+            names+=("$name"); item "${#names[@]}" "$title" "$on   $does"
+        done <<< "$(plugin_records plugin)"
+        while IFS=$'\037' read -r _ file problem; do
+            [ -z "$file" ] || warn "$file is not used: $problem"
+        done <<< "$(plugin_records bad)"
+        if [ "${#names[@]}" = 0 ]; then info "None yet. Put a plugin's zip file in this folder, or choose A or E:"
+        else echo; hint "Zip files in this folder are read by themselves, from the next call on:"; fi
+        hint "$PLUGINS"
+        echo
+        item A "Add a plugin" "from a .zip file, or a folder"
+        item E "Add an example" "guestbook, call log, virtual machine, modem"
+        item B "Back"
+        menu_key k
+        case $k in
+            a)  ask file "The .zip file or folder (Enter: go back)" ""
+                if [ -n "$file" ]; then run_part add_plugin "$file"; pause; fi ;;
+            e)  screen "Examples"; echo; n=()
+                for e in "$PLUGINS"/examples/*/; do e=${e%/}; n+=("$e"); item "${#n[@]}" "${e##*/}" \
+                    "$(sed -nE 's/^ *"description": "(.*)",?$/\1/p' "$e/plugin.json" 2>/dev/null)"; done
+                echo; ask k "Which one (Enter: go back)" ""
+                if [[ $k =~ ^[1-9][0-9]?$ ]] && [ "$k" -le "${#n[@]}" ]; then run_part add_plugin "${n[k - 1]}"; pause; fi ;;
+            b|q) return 0 ;;
+            *)  if [[ $k =~ ^[1-9][0-9]?$ ]] && [ "$k" -le "${#names[@]}" ]; then menu_plugin "${names[k - 1]}"; else no_such "$k"; fi ;;
+        esac
+    done
+}
+
+menu_plugin() {
+    local name=$1 k keys pages on title version does text key kind label value choices page
+    while true; do
+        IFS=$'\037' read -r _ _ on title version does text _ <<< "$(plugin_records plugin "$name")"
+        [ -n "$title" ] || return 0
+        screen "${title:0:33}"
+        echo
+        if [ -n "$text" ]; then info "${text:0:66}"; echo; fi
+        item O "On or off" "$on"
+        keys=(); pages=()
+        while IFS=$'\037' read -r _ _ key kind label value choices; do
+            [ -n "$key" ] || continue
+            keys+=("$key")
+            if [ "$kind" = secret ] && [ -n "$value" ]; then value="(hidden)"; fi
+            if [ "$kind" = yesno ]; then value=$(yesno "$value"); fi
+            printf '   %s[%s]%s %s: %s%s%s\n' "$C_C$C_B" "${#keys[@]}" "$C_0" "$label" "$C_D" "${value:0:40}" "$C_0"
+        done <<< "$(plugin_records setting "$name")"
+        while IFS=$'\037' read -r _ _ page label; do
+            [ -n "$page" ] || continue
+            pages+=("$page"); item "$((${#keys[@]} + ${#pages[@]}))" "$label"
+        done <<< "$(plugin_records page "$name")"
+        echo
+        item R "Remove it"
+        item B "Back"
+        menu_key k
+        case $k in
+            o)  run_part plugin_switch "$name" "$([ "$on" = on ] && echo off || echo on)" ;;
+            r)  run_part remove_plugin "$name"; pause ;;
+            b|q) return 0 ;;
+            *)  if ! [[ $k =~ ^[1-9][0-9]?$ ]] || [ "$k" -gt $((${#keys[@]} + ${#pages[@]})) ]; then no_such "$k"; continue; fi
+                if [ "$k" -le "${#keys[@]}" ]; then run_part set_plugin "$name" "${keys[k - 1]}"
+                else screen "${title:0:33}"; run_part plugin_tool TTY page "$name" "${pages[k - 1 - ${#keys[@]}]}"; fi
+                pause ;;
+        esac
+        load_plugin_list
+    done
+}
+
 menu_control() {
     local k
     while true; do
@@ -2155,6 +2404,7 @@ usage() {
         "$CMD logs" "watch the server work (Ctrl-C stops watching)" \
         "$CMD user add NAME" "another PPP user, with a password of their own" \
         "$CMD user list" "the PPP users ($CMD user shows the rest)" \
+        "$CMD plugin" "the plugins ($CMD plugin help shows the rest)" \
         "$CMD ppp lan|slirp" "callers on your local network, or hidden" \
         "$CMD apply" "use what you changed in settings.env" \
         "$CMD rebuild" "build it again and start it" \
@@ -2192,7 +2442,7 @@ cmd_restart() {
     ! was_fax_only || die "This server was set up for faxes only, and this version is for modems only.
        The fax server is now: $FAX_URL"
     ! was_bbs || die "$BBS_GONE Run $CMD."
-    (umask 077; start_users)     # or Docker makes the folder, as root
+    (umask 077; start_users; start_plugins)     # or Docker makes the folders, as root
     compose up -d --force-recreate
     echo; good "Restarted. $CMD status shows how it is doing."
 }
@@ -2225,6 +2475,7 @@ main() {
         status) shift; cmd_status "$@" ;;
         update) shift; cmd_update "$@" ;;
         user) shift; cmd_user "$@" ;;
+        plugin|plugins) shift; cmd_plugin "$@" ;;
         ppp) shift; cmd_ppp "$@" ;;
         apply) shift; cmd_apply "$@" ;;
         rebuild) shift; cmd_rebuild "$@" ;;

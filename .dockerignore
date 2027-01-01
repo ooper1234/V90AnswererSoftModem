@@ -10,6 +10,8 @@ third_party/BinModemLatest
 deploy/generated
 deploy/logs
 deploy/recordings
+deploy/plugin-data
+plugins
 deploy/fax
 deploy/handoff
 deploy/bbs

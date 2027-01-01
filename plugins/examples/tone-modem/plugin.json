@@ -1,0 +1,8 @@
+{
+  "api": 1,
+  "name": "tone-modem",
+  "title": "Tone modem 300",
+  "version": "1.0",
+  "description": "an example of a new kind of modem: 300 bit/s with two tones each way",
+  "modem": true
+}

@@ -7,6 +7,7 @@
 #include "serial/sm_async.h"
 #include "ast_socket/sm_ast_socket.h"
 #include "sm_legacy_detect.h"
+#include "sm_plugins.h"
 
 #include <sys/types.h>
 #include <stdio.h>
@@ -114,6 +115,10 @@ typedef struct {
     sm_bitq_t txbits;               /* pppd bytes -> modem TX bits */
     int tx_lead_mark;               /* idle mark bits still owed before TX data */
     sm_deframer_t deframer;         /* modem RX bits -> pppd bytes */
+
+    sm_plugins_t *plugins;          /* NULL: none */
+    char number[24];                /* the caller's, when Asterisk tells it */
+    char mode_name[96];             /* what the call connected with */
 
     /* answer tone generator */
     int tone_samples_left;

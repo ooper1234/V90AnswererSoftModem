@@ -19,6 +19,12 @@ scripts/multilink/client.json
 /deploy/generated/
 /deploy/logs/
 /deploy/recordings/
+/deploy/plugin-data/
+
+# Your own plugins: only the guide and the examples are part of this
+/plugins/*
+!/plugins/README.md
+!/plugins/examples/
 
 # Local BinModem copies
 /third_party/BinModem55/

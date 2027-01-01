@@ -1,0 +1,17 @@
+{
+  "api": 1,
+  "name": "vm-serial",
+  "title": "Virtual machine",
+  "version": "1.0",
+  "description": "puts callers through to the serial port of a virtual machine or DOSBox",
+  "caller": {"first": true},
+  "service": true,
+  "settings": [
+    {"key": "address", "label": "The VM's serial port (address:port, or :port)", "type": "text", "default": "127.0.0.1:5000"},
+    {"key": "modem", "label": "Be a modem for the VM (Windows RAS, BBS)", "type": "yesno", "default": "y"},
+    {"key": "calls", "label": "Which calls go to the VM", "type": "choice", "choices": ["menu", "all"], "default": "menu"}
+  ],
+  "menu": [
+    {"id": "test", "title": "Is the VM there?"}
+  ]
+}

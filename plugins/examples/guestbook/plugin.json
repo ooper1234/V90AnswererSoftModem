@@ -1,0 +1,15 @@
+{
+  "api": 1,
+  "name": "guestbook",
+  "title": "Guestbook",
+  "version": "1.0",
+  "description": "read it and sign it",
+  "caller": true,
+  "settings": [
+    {"key": "welcome", "label": "Text at the top", "type": "text", "default": "Welcome to the guestbook!"},
+    {"key": "show", "label": "How many entries to show", "type": "number", "default": 10}
+  ],
+  "menu": [
+    {"id": "entries", "title": "Show all entries"}
+  ]
+}

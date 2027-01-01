@@ -181,6 +181,7 @@ letter and press Enter:
    [U] User Config            3 users
    [N] Network Config         192.168.1.50, SIP port 5060
    [R] Recording              off
+   [P] Plugins                2
 
    [T] Status                 what is running, recent calls
    [L] Live Log               watch calls as they happen
@@ -202,6 +203,7 @@ The same things as single commands:
 | `./setup.sh status --show-password` | The same, plus the ATA's password |
 | `./setup.sh logs` | Follow the logs |
 | `./setup.sh user add NAME` | Add a PPP user (also `user list`, `user password NAME`, `user remove NAME`) |
+| `./setup.sh plugin` | The [plugins](#plugins) (also `plugin add FILE`, `plugin on NAME`, `plugin off NAME`, `plugin set NAME`, `plugin remove NAME`) |
 | `./setup.sh ppp lan` / `slirp` | Put callers on your local network (pppd), or behind the server (SLiRP) |
 | `./setup.sh apply` | Use what you changed in `deploy/generated/settings.env`, with no questions |
 | `./setup.sh rebuild` | Build it again and start it, with the saved settings |
@@ -220,6 +222,14 @@ a newer one. Your settings are kept. What it did is in
 Settings and passwords are kept in `deploy/generated/`, readable only by
 you. The first build takes several minutes. See
 [Configuration](#configuration) to change things afterwards.
+
+### Plugins
+
+Drop a plugin's `.zip` in the `plugins/` folder, and the server reads it from
+the next call on. Plugins can be programs for callers, react to calls, add new
+kinds of modems, run in the background, and have settings in the menu. Four
+examples come with it, one of which puts callers through to a virtual machine
+or DOSBox. [How to use and write them](plugins/README.md).
 
 For your own Asterisk instead, or no Docker, install by hand:
 

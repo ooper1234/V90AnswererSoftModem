@@ -1,0 +1,15 @@
+{
+  "api": 1,
+  "name": "call-log",
+  "title": "Call log",
+  "version": "1.0",
+  "description": "keeps a list of calls, and can post them to Discord",
+  "events": ["connected", "ended"],
+  "settings": [
+    {"key": "webhook", "label": "Discord webhook address (empty: none)", "type": "secret"},
+    {"key": "numbers", "label": "Post the callers' whole numbers", "type": "yesno", "default": "n"}
+  ],
+  "menu": [
+    {"id": "last", "title": "Show the last 20 calls"}
+  ]
+}

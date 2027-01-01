@@ -390,6 +390,76 @@ static void call_put_bit(void *ud, int bit)
     sm_deframer_bit(&c->deframer, bit);
 }
 
+/* ------------------------------------------------------------------ */
+/* Plugins                                                             */
+/* ------------------------------------------------------------------ */
+
+static void plugin_event(sm_call_t *c, const char *event, double seconds)
+{
+    char values[512];
+    int rate = c->negotiated_rate, tx = rate;
+
+    if (!c->plugins)
+        return;
+    if (c->plugins->owns_call)
+        tx = c->plugins->tx_rate;
+#ifdef SM_HAVE_BM
+    else if (c->bm && rate)
+        tx = bm_rate_tx(c->bm);
+#endif
+    snprintf(values, sizeof(values),
+             "id=%d\nnumber=%s\nmode=%s\nrx=%d\ntx=%d\nseconds=%d\nbytes_in=%lld\nbytes_out=%lld\n",
+             c->call_id, c->number, c->mode_name, rate, tx, (int) seconds, c->data_bytes_rx, c->data_bytes_tx);
+    sm_plugins_event(c->plugins, event, values);
+}
+
+/* One chunk. Returns 1 when a plugin's modem has the call: nothing else is to
+   touch the line then. */
+static int plugin_modem(sm_call_t *c, const int16_t *in, int n)
+{
+    int claimed = 0, nobodys = 0;
+
+    if (!c->plugins)
+        return 0;
+#ifdef SM_HAVE_BM
+    nobodys = caller_unknown(c);
+#endif
+    if (!sm_plugins_audio(c->plugins, in, c->txbuf, n, nobodys, &claimed, &c->txbits, call_put_bit, c))
+        return 0;
+    if (claimed)
+    {
+#ifdef SM_HAVE_BM
+        b202_stop_listening(c);
+        c->b202_heard = 0;
+        if (c->bm)
+            bm_destroy((bm_answerer *) c->bm);
+        c->bm = NULL;
+#endif
+        c->mode = SM_CALL_MODE_V22;
+        c->phase = SM_CALL_HANDSHAKE;
+        c->legacy_probe = 0;
+        c->legacy_gap = 0;
+        sm_deframer_init(&c->deframer);
+        sm_log_message(&c->log, SM_LOG_FLOW, "a plugin's modem takes the call: %s", c->plugins->mode);
+    }
+    if (c->phase == SM_CALL_HANDSHAKE && c->plugins->connected)
+    {
+        c->phase = SM_CALL_DATA;
+        c->negotiated_rate = c->plugins->rx_rate;
+        snprintf(c->mode_name, sizeof(c->mode_name), "%s", c->plugins->mode);
+        sm_log_message(&c->log, SM_LOG_FLOW, "==> DATA MODE at %d bps rx, %d bps tx (plugin: %s)",
+                       c->plugins->rx_rate, c->plugins->tx_rate, c->plugins->mode);
+    }
+    if (c->plugins->hang_up && c->phase != SM_CALL_HANGUP)
+    {
+        sm_log_message(&c->log, SM_LOG_FLOW, "call ended: the plugin's modem has hung up");
+        c->phase = SM_CALL_HANGUP;
+    }
+    c->samples_in += n;
+    c->samples_out += n;
+    return 1;
+}
+
 static const char *status_name(v22bis_status_t st)
 {
     switch (st)
@@ -979,6 +1049,7 @@ static void bm_poll(sm_call_t *c, int n)
             sm_log_message(&c->log, SM_LOG_FLOW,
                            "==> DATA MODE at %d bps rx, %d bps tx (%s)",
                            rate, bm_rate_tx(c->bm), ph);
+            snprintf(c->mode_name, sizeof(c->mode_name), "%s", ph);
             sm_log_message(&c->log, SM_LOG_FLOW,
                            "binmodem: error control=%s compression=%s damaged_frames=%llu",
                            bm_error_control(c->bm) ? "V.42 LAPM" : "none",
@@ -1067,6 +1138,9 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
         c->cap_count += n;
     }
     /*endif*/
+
+    if (plugin_modem(c, in, n))
+        return;
 
 #ifdef SM_HAVE_BM
     if (!early_caller(c, in, n) && c->legacy_gap > 0) {
@@ -1479,6 +1553,7 @@ static void process_audio(sm_call_t *c, const int16_t *in, int n)
                        c->negotiated_rate,
                        c->modem.bell212a ? "Bell 212A"
                        : c->modem.rx.sixteen_way_decisions ? "16-way" : "4-way");
+        snprintf(c->mode_name, sizeof(c->mode_name), "%s", c->modem.bell212a ? "Bell 212A" : "V.22bis");
 #ifdef SM_HAVE_BM
         if (!c->v22_ec && !(getenv("V22_V42") && strcmp(getenv("V22_V42"), "0") == 0))
         {
@@ -1535,6 +1610,26 @@ static int start_pppd(sm_call_t *c)
     else
         log_path[0] = 0;
     pc.log_path = log_path[0] ? log_path : NULL;
+    if (c->plugins)
+    {
+        /* For the plugins' programs (v90_plugins.py). Each call is its own
+           process, so this goes no further than this call. */
+        char number[16];
+
+        setenv("V90_CALL_NUMBER", c->number, 1);
+        setenv("V90_CALL_MODE", c->mode_name, 1);
+        snprintf(number, sizeof(number), "%d", c->call_id);
+        setenv("V90_CALL_ID", number, 1);
+        snprintf(number, sizeof(number), "%d", c->negotiated_rate);
+        setenv("V90_CALL_RX", number, 1);
+#ifdef SM_HAVE_BM
+        if (c->bm)
+            snprintf(number, sizeof(number), "%d", bm_rate_tx(c->bm));
+#endif
+        if (c->plugins->owns_call)
+            snprintf(number, sizeof(number), "%d", c->plugins->tx_rate);
+        setenv("V90_CALL_TX", number, 1);
+    }
 
     c->pppd_pid = sm_pppd_spawn(&pc, &c->ppp_fd);
     if (c->pppd_pid < 0)
@@ -1621,6 +1716,17 @@ int sm_call_run(sm_call_t *c, int socket_fd)
             char u[37];
             sm_ast_uuid_string(payload, u);
             sm_log_message(&c->log, SM_LOG_FLOW, "call start, UUID %s", u);
+            /* 9000nnnn-nnnn-nnnn-nnnn-000000000090: setup.sh's dialplan puts
+               the caller's number in it, filled up with f. */
+            if (strncmp(u, "9000", 4) == 0 && strcmp(u + 24, "000000000090") == 0)
+            {
+                int len = 0;
+
+                for (int k = 4; k < 24 && u[k] != 'f'; k++)
+                    if (u[k] != '-')
+                        c->number[len++] = u[k];
+                c->number[len] = 0;
+            }
 #ifdef SM_HAVE_BM
             /* UUID ...0091: the dialplan's mark for a caller whose modem
                stalls in V.90 phase 3 after V.92 Quick Connect (a USR
@@ -1657,11 +1763,17 @@ int sm_call_run(sm_call_t *c, int socket_fd)
     }
 
     clock_gettime(CLOCK_MONOTONIC, &call_started);
+    c->plugins = sm_plugins_start(c->cfg.pppd_path);
+    plugin_event(c, "started", 0);
     while (c->phase != SM_CALL_HANGUP)
     {
         /* Speaking first to a line nobody has answered is not data mode. */
         if (c->phase == SM_CALL_DATA && !c->b202_unproven)
+        {
+            if (!reached_data)
+                plugin_event(c, "connected", (double) c->samples_in / SM_SAMPLE_RATE);
             reached_data = 1;
+        }
         /*endif*/
         if (!reached_data && handshake_limit > 0.0)
         {
@@ -1771,6 +1883,15 @@ out:
                            cc[3], cc[2], cc[3] ? 100.0*((double) cc[3] - (double) cc[2])/(double) cc[3] : 0.0);
         }
         /*endif*/
+    }
+    if (c->plugins)
+    {
+        plugin_event(c, "ended", (double) c->samples_in / SM_SAMPLE_RATE);
+        if (c->plugins->late || c->plugins->lost)
+            sm_log_message(&c->log, SM_LOG_WARNING, "plugins: %d chunks of sound late, %d messages lost",
+                           c->plugins->late, c->plugins->lost);
+        sm_plugins_stop(c->plugins);
+        c->plugins = NULL;
     }
     if (c->cap_in)
         fclose(c->cap_in);

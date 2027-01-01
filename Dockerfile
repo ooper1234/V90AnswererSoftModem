@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 slirp p
 WORKDIR /opt/v90
 COPY --from=build /src/build/sm_daemon ./sm_daemon
 COPY --from=build /src/scripts/ppp-slirp.py ./ppp-slirp.py
-COPY scripts/ppp-lan.py scripts/ppp_users.py ./
+COPY scripts/ppp-lan.py scripts/ppp_users.py scripts/v90_plugins.py ./
 COPY --from=build /src/scripts/slirp-select-fix.so ./slirp-select-fix.so
 # The modem runs these as programs, whatever a download did to their modes.
 RUN chmod 755 ./ppp-slirp.py ./ppp-lan.py

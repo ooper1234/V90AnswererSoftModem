@@ -11,6 +11,8 @@ those usernames and passwords ("Login incorrect" otherwise). --auth on the
 daemon without any login is refused, as there would be nothing to check one
 against.
 
+Plugins for callers (v90_plugins.py) come before PPP, for those who ask.
+
 With PPP_LAN_POOL set, callers go on the local network instead: ppp-lan.py.
 """
 import os
@@ -20,6 +22,13 @@ import sys
 import tempfile
 
 import ppp_users
+
+if os.environ.get("V90_PLUGINS"):
+    try:
+        import v90_plugins
+        v90_plugins.before_ppp(45)
+    except Exception as e:      # PPP works without them
+        print(f"plugins: no menu for this caller: {e!r}", file=sys.stderr, flush=True)
 
 if os.environ.get("PPP_LAN_POOL"):
     lan = Path(__file__).resolve().with_name("ppp-lan.py")

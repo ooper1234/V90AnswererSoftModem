@@ -63,6 +63,7 @@ add_library(softmodem STATIC
     src/ast_socket/sm_ast_socket.c
     src/ppp/sm_pppd.c
     src/call/sm_call.c
+    src/call/sm_plugins.c
     src/sip/sm_sip.c
     ${SM_V8_SRC}
 )

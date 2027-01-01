@@ -52,6 +52,10 @@ services:
     network_mode: host
     restart: unless-stopped
     env_file: ./generated/answerer.env
+    environment:
+      V90_PLUGINS: /opt/v90/plugins
+      V90_PLUGIN_STATE: /etc/v90-plugins
+      V90_PLUGIN_DATA: /var/lib/v90-plugins
     command: ["--listen", "127.0.0.1", "--port", "${ANSWERER_PORT}", "--v90", "--v34",
               "--pppd", "/opt/v90/ppp-slirp.py",
               "--local-ip", "10.0.2.2", "--peer-ip", "10.0.2.15", "--dns1", "10.0.2.3",
@@ -60,5 +64,31 @@ services:
       - ./logs:/var/log/v90
       # The PPP users (users.env), read at every call.
       - ./generated/ppp:/etc/v90-ppp:ro
+      # Plugins (zip files), their settings, and the files they keep.
+      - ../plugins:/opt/v90/plugins:ro
+      - ./generated/plugins:/etc/v90-plugins:ro
+      - ./plugin-data:/var/lib/v90-plugins
+    logging:
+      options: {max-size: "20m", max-file: "3"}
+
+  # The plugins that run all the time (the others run with each call, in the
+  # answerer). Does nothing while there are none.
+  plugins:
+    image: v90modem-answerer
+    pull_policy: never
+    container_name: v90modem-plugins
+    network_mode: host
+    restart: unless-stopped
+    depends_on: [answerer]
+    entrypoint: ["python3", "-u", "/opt/v90/v90_plugins.py", "services"]
+    command: []
+    environment:
+      V90_PLUGINS: /opt/v90/plugins
+      V90_PLUGIN_STATE: /etc/v90-plugins
+      V90_PLUGIN_DATA: /var/lib/v90-plugins
+    volumes:
+      - ../plugins:/opt/v90/plugins:ro
+      - ./generated/plugins:/etc/v90-plugins:ro
+      - ./plugin-data:/var/lib/v90-plugins
     logging:
       options: {max-size: "20m", max-file: "3"}

@@ -12,6 +12,7 @@ file is read for every call, so a change needs no restart.
 """
 import ctypes
 import ctypes.util
+import hmac
 import ipaddress
 import os
 from pathlib import Path
@@ -36,6 +37,15 @@ def hashed(password):
     if not made or not made.startswith(b"$6$"):
         raise SystemExit("The passwords cannot be hashed")
     return made.decode()
+
+
+def matches(password, secret):
+    """Whether this is the password of a hash; never, where there is no hash."""
+    library = ctypes.CDLL(ctypes.util.find_library("crypt") or "libcrypt.so.1")
+    library.crypt.restype = ctypes.c_char_p
+    # Takes as long for a name that does not exist.
+    made = library.crypt(password.encode(), (secret or "$6$nobody$").encode()) or b"*"
+    return secret is not None and hmac.compare_digest(made, secret.encode())
 
 
 def logins():
